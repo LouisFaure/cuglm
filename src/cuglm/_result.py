@@ -26,8 +26,10 @@ class Status:
     NO_COX_REID = 6
     ALPHA_MAX = 7  # dispersion_status only: the likelihood still increases at alpha = 1e16
     # The fit converged, but the Fisher information there is singular to rounding (cells deep in
-    # a saturated tail leave a combination of coefficients unidentified): cov is NaN, and so
-    # are Wald tests. The likelihood is maximised, so deviance, loglik and lrt() stand.
+    # a saturated tail leave a combination of coefficients unidentified, such as a patient whose
+    # cells have no counts). cov and se are NaN for the coefficients involved, and so are Wald
+    # tests that use them; the others keep their variances. The likelihood is maximised, so
+    # deviance, loglik and lrt() stand.
     SINGULAR = 8
 
 
@@ -115,7 +117,11 @@ class GLMResult:
             # Dependent rows test the same null with too many degrees of freedom.
             raise ValueError("contrast rows must be non-empty and linearly independent")
         est = self.coef @ C.T  # (G, k)
-        var = np.einsum("ki,gij,lj->gkl", C, self.cov, C)  # (G, k, k)
+        # Only the coefficients the contrast uses: a SINGULAR fit has NaN cov for unidentified
+        # coefficients, and 0 * NaN would spread to every test.
+        used = (C != 0).any(axis=0)
+        Cu = C[:, used]
+        var = np.einsum("ki,gij,lj->gkl", Cu, self.cov[:, used][:, :, used], Cu)  # (G, k, k)
         gaussian = self.family == "gaussian"
         if C.shape[0] == 1:
             se = np.sqrt(var[:, 0, 0])

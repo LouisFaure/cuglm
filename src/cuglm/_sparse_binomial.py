@@ -300,7 +300,7 @@ def fit_binomial_sparse(
         B[k], dev[k], score[k], H[k], status[k] = (a[worse] for a in kept)
 
     H[degenerate] = cp.eye(p)
-    cov = covariance(H, status, cp)  # H is at the last accepted coefficients
+    cov, null = covariance(H, status, cp)  # H is at the last accepted coefficients
     B[degenerate] = cp.nan
     cov[degenerate] = cp.nan
     dev[degenerate] = 0.0
@@ -314,4 +314,5 @@ def fit_binomial_sparse(
         "scale": cp.ones(G),
         "n_iter": n_iter,
         "status": status,
+        "null": null,
     }

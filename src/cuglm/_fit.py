@@ -186,6 +186,7 @@ def fit(
         "scale": np.empty(n_features),
         "n_iter": np.empty(n_features, dtype=np.int32),
         "status": np.empty(n_features, dtype=np.int8),
+        "null": np.zeros((n_features, n_coef, n_coef)),  # see _solvers.covariance (Gaussian: none)
     }
     disp_status = np.empty(n_features, dtype=np.int8) if method is not None else None
     for start, stop in feature_blocks(n_features, batch_size):
@@ -220,10 +221,28 @@ def fit(
     return _result(Y, X_host, family, link, alpha_host, offset_host, _to_x_basis(out, R_inv), disp_status, opts)
 
 
+# A coefficient whose share of a null direction (relative to the direction's largest) is
+# above this is not identified by the data.
+_NULL_SHARE = 1e-6
+
+
 def _to_x_basis(out, R_inv):
-    """Coefficients and covariances fitted on Q, mapped back to the columns of X."""
+    """Coefficients and covariances fitted on Q, mapped back to the columns of X.
+
+    For a SINGULAR fit, the null directions of the information (out["null"], on Q) become
+    R^-1 null on X; the rows and columns of cov for the coefficients they involve are set to
+    NaN, and the rest of cov, from the pseudo-inverse, stays valid.
+    """
     out["coef"] = out["coef"] @ R_inv.T
     out["cov"] = R_inv @ out["cov"] @ R_inv.T
+    null = out.pop("null", None)
+    if null is not None:
+        N = np.abs(R_inv @ null)
+        share = N / np.maximum(N.max(axis=1, keepdims=True), 1e-300)  # zero columns stay 0
+        unidentified = (share > _NULL_SHARE).any(axis=2)
+        g, j = np.nonzero(unidentified)
+        out["cov"][g, j, :] = np.nan
+        out["cov"][g, :, j] = np.nan
     return out
 
 

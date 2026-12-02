@@ -56,8 +56,11 @@ adjustment, as glmGamPoi does), `ALPHA_MAX`, `STALLED` or `MAX_ITER`.
 
 `res.status` is `SINGULAR` for a fit that converged where the Fisher information is singular to
 rounding. This happens when cells deep in a saturated tail leave a combination of coefficients
-unidentified. Such a fit has NaN `cov`, `se` and Wald tests. The deviance and `lrt()` stay valid,
-because the likelihood is still maximised.
+unidentified, for example a patient covariate for a gene with no counts in that patient. The
+coefficients in that combination get NaN in `cov` and `se`, and so does any Wald test that uses
+them. The other coefficients keep their variances, so a test of the program or condition of
+interest stays valid. The deviance and `lrt()` stay valid as well, because the likelihood is
+still maximised.
 
 ### Binarized peaks
 

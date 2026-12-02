@@ -630,3 +630,27 @@ def test_wald_contrast_rows_are_scaled_before_the_rank_check():
         res.wald([np.nan, 1.0])
     with pytest.raises(ValueError, match="independent"):
         res.wald([[1.0, 0.0], [0.0, 0.0]])
+
+
+def test_singular_fit_keeps_the_identified_coefficients(device):
+    """A gene with no counts in one patient, whose cells sit at offset -35: that patient's
+    coefficient is unidentified and the information singular, but the covariate's coefficient
+    is identified. Its SE and Wald test must survive (they were NaN with the rest of cov) and
+    match the fit without that patient's cells; only the patient's own entries are NaN."""
+    rng = np.random.default_rng(5)
+    n = 600
+    patient = rng.integers(0, 3, n)
+    x = rng.normal(size=n)
+    X = np.column_stack([np.ones(n), x, patient == 1, patient == 2]).astype(float)
+    mu = np.exp(0.5 + 0.4 * x)
+    y = rng.poisson(mu).astype(float)
+    y[patient == 2] = 0.0
+    res = cuglm.fit(y[:, None], X, family="poisson", offset=np.where(patient == 2, -35.0, 0.0), device=device)
+    keep = patient != 2
+    ref = cuglm.fit(y[keep, None], X[keep][:, :3], family="poisson", device="cpu")
+    assert res.status[0] == Status.SINGULAR
+    assert np.isnan(res.se[0, 3]) and np.isnan(res.wald([0, 0, 0, 1])["pvalue"]).all()
+    np.testing.assert_allclose(res.coef[0, :3], ref.coef[0], rtol=1e-6)
+    np.testing.assert_allclose(res.se[0, :3], ref.se[0], rtol=1e-6)
+    np.testing.assert_allclose(res.wald([0, 1, 0, 0])["pvalue"], ref.wald([0, 1, 0])["pvalue"], rtol=1e-6)
+    np.testing.assert_allclose(res.wald(np.eye(4)[1:3])["pvalue"], ref.wald(np.eye(3)[1:])["pvalue"], rtol=1e-6)

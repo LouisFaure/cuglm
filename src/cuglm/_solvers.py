@@ -168,15 +168,25 @@ _SINGULAR_RCOND = 100 * np.finfo(np.float64).eps
 
 
 def covariance(H, status, xp):
-    """cov = H^-1 per feature, NaN where H is not numerically positive definite; status is
-    updated in place, CONVERGED -> SINGULAR there."""
+    """(cov, null) per feature from the Fisher information H; status is updated in place,
+    CONVERGED -> SINGULAR where H is not numerically positive definite.
+
+    cov = H^-1, or where H is singular its pseudo-inverse, which gives the right variance for
+    any combination of coefficients orthogonal to the null space. null holds the eigenvectors
+    that span the null space as columns (the other columns are zero); _fit._to_x_basis uses
+    them to blank the coefficients the data do not identify. A non-finite H is all null.
+    """
     p = H.shape[-1]
+    eye = xp.eye(p)[None]
     finite = xp.isfinite(H).all(axis=(1, 2))
-    ev = xp.linalg.eigvalsh(xp.where(finite[:, None, None], H, xp.eye(p)[None]))
-    singular = ~finite | ~(ev[:, 0] > _SINGULAR_RCOND * p * ev[:, -1])
-    cov = xp.where(singular[:, None, None], xp.nan, inv(xp.where(singular[:, None, None], xp.eye(p)[None], H), xp))
+    ev, V = xp.linalg.eigh(xp.where(finite[:, None, None], H, eye))
+    small = ~finite[:, None] | ~(ev > _SINGULAR_RCOND * p * ev[:, -1:])
+    singular = small.any(axis=1)
+    inv_ev = xp.where(small, 0.0, 1.0 / xp.where(small, 1.0, ev))
+    pinv = (V * inv_ev[:, None, :]) @ xp.swapaxes(V, 1, 2)
+    cov = xp.where(singular[:, None, None], pinv, inv(xp.where(singular[:, None, None], eye, H), xp))
     status[singular & (status == CONVERGED)] = Status.SINGULAR
-    return cov
+    return cov, V * small[:, None, :]
 
 
 def cap_step(step, B, x_max, xp):
@@ -305,7 +315,7 @@ def fit_irls_block(
     w, _ = family.weights_and_resid(Y, eta, mu)
     H = _batched_xtwx(X_outer, w, p)
     H = xp.where(degenerate[:, None, None], xp.eye(p)[None], H)
-    cov = covariance(H, status, xp)
+    cov, null = covariance(H, status, xp)
 
     loglik = family.loglik(Y, eta, mu)
     # All-zero (all-one) features: the likelihood's supremum is at mu -> 0 (p -> 1), where it is 1.
@@ -323,5 +333,6 @@ def fit_irls_block(
         "scale": xp.ones(G),
         "n_iter": n_iter,
         "status": status,
+        "null": null,
         "mu": mu,
     }
