@@ -59,6 +59,7 @@ def main():
     ap.add_argument("--density", type=float, default=0.03)
     ap.add_argument("--link", default="logit", choices=["logit", "cloglog"])
     ap.add_argument("--lrt", action="store_true", help="also run the LRT for the group coefficient")
+    ap.add_argument("--check", type=int, default=500, help="peaks to refit on the dense path and compare (0: none)")
     args = ap.parse_args()
 
     t = time.perf_counter()
@@ -80,6 +81,17 @@ def main():
     print(f"fit {fit_s:.1f}s  iterations mean {passes - 1:.2f} max {res.n_iter.max()}  {rate:.1f} G cell-peaks/s")
     print("status counts", dict(zip(*np.unique(res.status, return_counts=True), strict=True)))
     print("peak GPU memory (pool) GB", cp.get_default_memory_pool().total_bytes() / 1e9)
+    if args.check:
+        # The same peaks through the dense block path: an independent implementation.
+        sel = np.sort(np.random.default_rng(1).choice(Y.shape[1], min(args.check, Y.shape[1]), replace=False))
+        ref = cuglm.fit(Y[:, sel].toarray(), X, family="binomial", link=args.link, size_factors=depth, device="gpu")
+        ok = np.isfinite(ref.coef).all(axis=1) & (np.abs(ref.coef).max(axis=1) < 10)
+        err = np.abs((res.coef[sel] - ref.coef) / ref.se)[ok].max(initial=0.0)
+        dev = (np.abs(res.deviance[sel] - ref.deviance) / (np.abs(ref.deviance) + 0.1)).max()
+        same = (res.status[sel] == ref.status).all()
+        print(f"check vs dense path on {len(sel)} peaks ({ok.sum()} identified): max |coef diff| / SE {err:.1e}, "
+              f"max relative deviance diff {dev:.1e}, same status {same}")  # fmt: skip
+        assert err < 1e-6 and dev < 1e-9 and same, "sparse kernel disagrees with the dense path"
     if args.lrt:
         t = time.perf_counter()
         lrt = res.lrt(X[:, [0, 2, 3]])

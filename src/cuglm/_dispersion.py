@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import math
 
-from ._backend import special
+from ._backend import solve, special
+from ._families import nb_loglik
 from ._result import Status
 
 ALPHA_MIN = 1e-8  # below this, "no overdispersion" (glmGamPoi's far-left test point)
@@ -73,11 +74,13 @@ def _power_sums(y):
 def _d_terms(y, alpha, xp):
     """D(y, alpha) and alpha dD/dalpha.
 
-    Below _Z_SERIES = alpha y, D = sum_j (-1)^(j+1) alpha^j P_j(y), truncated after six terms
+    Below _Z_SERIES = alpha max(y, 1), D = sum_j (-1)^(j+1) alpha^j P_j(y), truncated after six terms
     (relative error below (alpha y)^6); above it, the digamma form.
     """
     sc = special(xp)
-    z = alpha * y
+    # The series is in powers of alpha with coefficients P_j(y); alpha y < 1e-2 bounds its terms
+    # only for y >= 1 (y = 0 and y = 1 give P_j = 0). max(y, 1) also covers fractional counts.
+    z = alpha * xp.maximum(y, 1.0)
     small = z < _Z_SERIES
     a = alpha
     d_series = xp.zeros_like(z)
@@ -113,8 +116,9 @@ def score_and_hessian(Y, mu, alpha, X, X_outer, cr_factor, xp):
         B = (X_outer.T @ w).T.reshape(-1, p, p)
         M = (X_outer.T @ w2).T.reshape(-1, p, p)
         N = (X_outer.T @ (w2 * w)).T.reshape(-1, p, p)
-        BiM = xp.linalg.solve(B, M)
-        BiN = xp.linalg.solve(B, N)
+        # A singular B (one feature's) gives NaN for that feature, which callers mark STALLED.
+        BiM = solve(B, M, xp)
+        BiN = solve(B, N, xp)
         T = xp.trace(BiM, axis1=1, axis2=2)
         T2 = xp.einsum("gij,gji->g", BiM, BiM)
         TN = xp.trace(BiN, axis1=1, axis2=2)
@@ -123,19 +127,47 @@ def score_and_hessian(Y, mu, alpha, X, X_outer, cr_factor, xp):
     return score, hess
 
 
-def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp):
-    """alpha per feature (G,) at fixed mu, plus iteration counts and Status codes."""
-    G = Y.shape[1]
-    alpha = xp.zeros(G)
-    n_iter = xp.zeros(G, dtype=xp.int32)
-    status = xp.full(G, Status.MAX_ITER, dtype=xp.int8)
+def objective(Y, mu, alpha, X_outer, p, cr_factor, xp):
+    """NB log-likelihood at fixed mu, minus cr_factor / 2 * log det(X^T W X); alpha may be 0.
 
+    A singular X^T W X gives -inf, so that point never wins a comparison (log det = -inf would
+    otherwise make the adjusted likelihood +inf).
+    """
+    ll = nb_loglik(Y, mu, alpha, xp)
+    if cr_factor:
+        w = mu / (1.0 + alpha[None, :] * mu)
+        B = (X_outer.T @ w).T.reshape(-1, p, p)
+        sign, logdet = xp.linalg.slogdet(B)
+        ll = xp.where(sign > 0, ll - 0.5 * cr_factor * logdet, -xp.inf)
+    return ll
+
+
+# "mle": where the score at ALPHA_MIN is negative, the best point of this grid of log(alpha)
+# (four per decade) is refined by the search and then compared with alpha = 0, to catch an
+# interior maximum beyond a dip.
+_GRID = tuple(math.log(10.0) * k / 4 for k in range(-24, 33))
+
+
+def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp, global_check=False):
+    """alpha per feature (G,) at fixed mu, plus iteration counts and Status codes.
+
+    As glmGamPoi: alpha = 0 (ALPHA_ZERO) when the score at ALPHA_MIN is not positive, else a
+    safeguarded Newton search on log(alpha) from the moment estimate. global_check ("mle")
+    replaces the score test by a comparison of the likelihood at alpha = 0 with its maximum on
+    a grid, since a negative score near 0 only shows a local maximum there.
+
+    If the Cox-Reid adjusted likelihood keeps increasing up to ALPHA_MAX, or cannot be
+    evaluated because X^T W X is singular, alpha is estimated without the adjustment
+    (NO_COX_REID), glmGamPoi's last fallback. Without the adjustment, a search that still ends
+    at ALPHA_MAX reports ALPHA_MAX, and one with no finite score STALLED.
+    """
+    G = Y.shape[1]
+    p = X.shape[1]
+    status = xp.full(G, Status.MAX_ITER, dtype=xp.int8)
     all_zero = (Y > 0).sum(axis=0) == 0
     s_left, _ = score_and_hessian(Y, mu, xp.full(G, ALPHA_MIN), X, X_outer, cr_factor, xp)
-    no_od = ~all_zero & ~(s_left > 0)
-    status[all_zero] = Status.ALL_ZERO
-    status[no_od] = Status.ALPHA_ZERO
-    todo = ~(all_zero | no_od)
+    bad = ~all_zero & ~xp.isfinite(s_left)
+    no_od = ~all_zero & ~bad & ~(s_left > 0)
 
     # Start from the moment estimate of the raw counts, as glmGamPoi's optimiser does.
     m = Y.mean(axis=0)
@@ -144,14 +176,73 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
     u = xp.clip(xp.log(start), _U_LO, _U_HI)
     lo = xp.full(G, _U_LO)
     hi = xp.full(G, _U_HI)
-    done = ~todo
 
+    rechecked = xp.zeros(G, dtype=bool)
+    if global_check and bool(no_od.any()):
+        j = xp.flatnonzero(no_od)
+        Yj, muj = Y[:, j], mu[:, j]
+        grid = xp.asarray(_GRID)
+        obj = xp.stack([objective(Yj, muj, xp.full(j.size, math.exp(g)), X_outer, p, cr_factor, xp) for g in _GRID])
+        k = xp.argmax(obj, axis=0)
+        # Every feature is refined: a grid point can fall short of alpha = 0 while the maximum
+        # between its neighbours beats it. The comparison happens after the search.
+        fin = xp.isfinite(obj[k, xp.arange(j.size)])
+        jj, kk = j[fin], k[fin]
+        no_od[jj] = False
+        rechecked[jj] = True
+        u[jj] = grid[kk]
+        lo[jj] = xp.where(kk > 0, grid[xp.maximum(kk - 1, 0)], _U_LO)
+        hi[jj] = xp.where(kk < len(_GRID) - 1, grid[xp.minimum(kk + 1, len(_GRID) - 1)], _U_HI)
+
+    status[all_zero] = Status.ALL_ZERO
+    status[no_od] = Status.ALPHA_ZERO
+    status[bad] = Status.STALLED
+    todo = ~(all_zero | no_od | bad)
+    n_iter = _search(Y, mu, u, lo, hi, todo, status, X, X_outer, cr_factor, tol, max_iter, xp)
+    alpha = xp.where(todo, xp.exp(u), 0.0)
+
+    # A grid-started search must still beat alpha = 0.
+    if bool(rechecked.any()):
+        j = xp.flatnonzero(rechecked)
+        obj = objective(Y[:, j], mu[:, j], alpha[j], X_outer, p, cr_factor, xp)
+        obj0 = objective(Y[:, j], mu[:, j], xp.zeros(j.size), X_outer, p, cr_factor, xp)
+        lose = j[~(obj > obj0)]
+        alpha[lose] = 0.0
+        status[lose] = Status.ALPHA_ZERO
+        todo[lose] = False
+
+    at_max = todo & (u > _U_HI - 1e-3)
+    # With the adjustment, a search that ran to ALPHA_MAX or stalled (a singular X^T W X) is
+    # redone without it.
+    redo = (at_max | (status == Status.STALLED)) if cr_factor else at_max
+    if bool(redo.any()):
+        j = xp.flatnonzero(redo)
+        if cr_factor:
+            a2, it2, st2 = estimate_dispersion_block(
+                Y[:, j], mu[:, j], X, X_outer, cr_factor=0.0, tol=tol, max_iter=max_iter, xp=xp,
+                global_check=global_check,
+            )  # fmt: skip
+            alpha[j] = a2
+            n_iter[j] += it2
+            status[j] = xp.where(st2 == Status.CONVERGED, Status.NO_COX_REID, st2)
+        else:
+            status[j] = Status.ALPHA_MAX
+    return alpha, n_iter, status
+
+
+def _search(Y, mu, u, lo, hi, todo, status, X, X_outer, cr_factor, tol, max_iter, xp):
+    """Safeguarded Newton on log(alpha) for the features in todo; updates u and status in place."""
+    n_iter = xp.zeros(Y.shape[1], dtype=xp.int32)
+    done = ~todo
     for _ in range(max_iter):
         idx = xp.flatnonzero(~done)
         if idx.size == 0:
             break
         ua, loa, hia = u[idx], lo[idx], hi[idx]
         s, h = score_and_hessian(Y[:, idx], mu[:, idx], xp.exp(ua), X, X_outer, cr_factor, xp)
+        # No score (a singular Cox-Reid matrix): stop where it is, STALLED.
+        bad = ~xp.isfinite(s)
+        s = xp.where(bad, 0.0, s)
         up = s > 0
         loa = xp.where(up, ua, loa)
         hia = xp.where(up, hia, ua)
@@ -170,8 +261,8 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
         lo[idx] = loa
         hi[idx] = hia
         n_iter[idx] += 1
+        conv = conv & ~bad
         status[idx[conv]] = Status.CONVERGED
-        done[idx[conv]] = True
-
-    alpha = xp.where(todo, xp.exp(u), 0.0)
-    return alpha, n_iter, status
+        status[idx[bad]] = Status.STALLED
+        done[idx[conv | bad]] = True
+    return n_iter

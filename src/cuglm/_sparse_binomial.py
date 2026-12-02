@@ -1,17 +1,17 @@
 """Bernoulli GLM on a sparse 0/1 matrix on the GPU, without densifying it.
 
 One CUDA kernel evaluates, for every peak at its current coefficients, the deviance, the score
-X^T r and the Fisher information X^T W X. Each thread block takes one peak and makes two passes:
+X^T r and the Fisher information X^T W X. Each thread block takes one peak and walks the cells
+in tiles: it first marks the peak's nonzero cells of the tile in a bitmap in shared memory (one
+CSC column, read once), then passes over every cell of the tile with its exact y.
+So a binary matrix needs only indptr and indices, never the dense (cells x peaks) response,
+and each cell's terms are computed once, with nothing added for y = 0 and taken back for y = 1
+(which would cancel catastrophically for a y = 1 cell deep in the cloglog tail, -log P(y = 0) = m).
 
-  1. over every cell, as if y were 0: the weights w do not depend on y, and neither do the
-     y = 0 parts of the score and the deviance;
-  2. over the peak's nonzero cells only (one CSC column), adding the y = 1 corrections.
-
-So a binary matrix needs only indptr and indices, never the dense (cells x peaks) response.
 Each pass evaluates a candidate step; when it is accepted, the same pass already supplies the
 information and score for the next step, so an iteration costs one kernel launch.
-The algorithm is the one in _solvers.fit_irls_block (same start, step halving, convergence rule
-and statuses), and the formulas are those of _families.Binomial.
+The algorithm is the one in _solvers.fit_irls_block (same start, step acceptance, convergence
+rule and statuses), and the formulas are those of _families.Binomial._terms.
 """
 
 from __future__ import annotations
@@ -20,44 +20,42 @@ from functools import cache
 
 import numpy as np
 
+from ._backend import inv
 from ._families import Binomial
 from ._result import Status
+from ._solvers import accept_step, step_outcome
 
 MAX_COEF = 12  # per-thread accumulators: p (p + 1) / 2 + p + 1 doubles
 _THREADS = 256
+_TILE_WORDS = 4096  # bitmap words per tile: 16 KiB of shared memory, 131072 cells
 
 _SOURCE = r"""
 #define P {p}
 #define NH (P * (P + 1) / 2)
 #define NOUT (NH + P + 1)
 #define CLOGLOG {cloglog}
-#define EPS 2.220446049250313e-16
-#define LOG_EPS (-36.04365338911715)
 
-// y = 0 part of one cell: Fisher weight w, score coefficient s (score += s x), deviance d.
-// y = 1 adds ds to the score coefficient and dd to the deviance.
-__device__ __forceinline__ void unit(double eta, double* w, double* s, double* d, double* ds, double* dd, bool one) {{
+// One cell, the formulas of _families.Binomial._terms: Fisher weight w, score coefficient s
+// (score += s x) and unit deviance d = -2 log P(y). Comparisons, not fmin/fmax, so that a NaN
+// eta stays NaN and step halving sees it.
+__device__ __forceinline__ void unit(double eta, bool one, double* w, double* s, double* d) {{
 #if CLOGLOG
-    const double m = exp(fmin(eta, 700.0));
-    const double em1 = expm1(-m);
-    const double p = fmin(fmax(-em1, EPS), 1.0 - EPS);
-    const double dv = m / p;
-    // log P(y = 0) = -m unless p was clipped.
-    const double lq = (p > EPS && p < 1.0 - EPS) ? -m : log1p(-p);
-    *w = fmax(m * (1.0 + em1), EPS) * dv;
-    *s = -p * dv;
-    *d = -2.0 * lq;
-    if (one) {{ *ds = dv; *dd = -2.0 * (log(p) - lq); }}
+    const double e = eta > 700.0 ? 700.0 : eta;
+    const double m = exp(e);
+    const double em = expm1(-m);                               // -P(y = 1)
+    const double q = m < 0.5 ? 1.0 + em : exp(-m);             // P(y = 0); one exp for small m
+    const double r = m < 1e-8 ? 1.0 + 0.5 * m : m / -em;       // m / P(y = 1)
+    *w = m * q * r;
+    if (one) {{ *s = q * r; *d = 2.0 * (log(r) - e); }}
+    else     {{ *s = -m;    *d = 2.0 * m; }}
 #else
-    // |eta| <= 30 keeps p (1 - p) >= 9e-14, above the eps floor, so d / v = 1 and w = v.
-    const double e = fmin(fmax(eta, -30.0), 30.0);
-    const double t = exp(-fabs(e));
+    const double t = exp(-fabs(eta));
     const double r = 1.0 / (1.0 + t);
-    const double p = e >= 0.0 ? r : t * r;
-    *w = p * (1.0 - p);
-    *s = -p;
-    *d = 2.0 * (fmax(e, 0.0) + log1p(t));
-    if (one) {{ *ds = 1.0; *dd = -2.0 * e; }}
+    const double p = eta >= 0.0 ? r : t * r;
+    const double l1 = log1p(t);
+    *w = t * r * r;  // p (1 - p) without cancellation
+    if (one) {{ *s = 1.0 - p; *d = 2.0 * ((eta < 0.0 ? -eta : 0.0) + l1); }}
+    else     {{ *s = -p;      *d = 2.0 * ((eta > 0.0 ? eta : 0.0) + l1); }}
 #endif
 }}
 
@@ -65,8 +63,10 @@ extern "C" __global__ void __launch_bounds__({threads})
 binomial_pass(const double* __restrict__ XT, const double* __restrict__ off,
               const long long* __restrict__ indptr, const int* __restrict__ indices,
               const double* __restrict__ B, const int* __restrict__ cols, const int n,
-              double* __restrict__ out)
+              const int tile_words, double* __restrict__ out)
 {{
+    extern __shared__ unsigned int bits[];  // tile_words words: the peak's nonzeros in the tile
+    __shared__ int n_marked;
     const long long slot = blockIdx.x;
     const int g = cols[slot];
     double b[P];
@@ -76,34 +76,45 @@ binomial_pass(const double* __restrict__ XT, const double* __restrict__ off,
     #pragma unroll
     for (int k = 0; k < NOUT; ++k) acc[k] = 0.0;
 
-    double x[P];
-    double w, s, d, ds, dd;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {{
-        double eta = off[i];
-        #pragma unroll
-        for (int k = 0; k < P; ++k) {{ x[k] = XT[(long long)k * n + i]; eta = fma(x[k], b[k], eta); }}
-        unit(eta, &w, &s, &d, &ds, &dd, false);
-        int h = 0;
-        #pragma unroll
-        for (int j = 0; j < P; ++j) {{
-            const double wx = w * x[j];
-            #pragma unroll
-            for (int k = j; k < P; ++k) {{ acc[h] = fma(wx, x[k], acc[h]); ++h; }}
-        }}
-        #pragma unroll
-        for (int k = 0; k < P; ++k) acc[NH + k] = fma(s, x[k], acc[NH + k]);
-        acc[NOUT - 1] += d;
-    }}
+    long long next = indptr[g];  // first nonzero not yet marked (indices are sorted)
     const long long stop = indptr[g + 1];
-    for (long long t = indptr[g] + threadIdx.x; t < stop; t += blockDim.x) {{
-        const int i = indices[t];
-        double eta = off[i];
-        #pragma unroll
-        for (int k = 0; k < P; ++k) {{ x[k] = XT[(long long)k * n + i]; eta = fma(x[k], b[k], eta); }}
-        unit(eta, &w, &s, &d, &ds, &dd, true);
-        #pragma unroll
-        for (int k = 0; k < P; ++k) acc[NH + k] = fma(ds, x[k], acc[NH + k]);
-        acc[NOUT - 1] += dd;
+    const int tile = tile_words * 32;
+    double x[P];
+    double w, s, d;
+    for (int base = 0; base < n; base += tile) {{
+        const int top = n - base < tile ? n : base + tile;
+        for (int k = threadIdx.x; k < tile_words; k += blockDim.x) bits[k] = 0u;
+        if (threadIdx.x == 0) n_marked = 0;
+        __syncthreads();
+        int marked = 0;
+        for (long long t = next + threadIdx.x; t < stop; t += blockDim.x) {{
+            const int i = indices[t];
+            if (i >= top) break;
+            atomicOr(&bits[(i - base) >> 5], 1u << ((i - base) & 31));
+            ++marked;
+        }}
+        if (marked) atomicAdd(&n_marked, marked);
+        __syncthreads();
+        next += n_marked;
+
+        for (int i = base + threadIdx.x; i < top; i += blockDim.x) {{
+            double eta = off[i];
+            #pragma unroll
+            for (int k = 0; k < P; ++k) {{ x[k] = XT[(long long)k * n + i]; eta = fma(x[k], b[k], eta); }}
+            const bool one = (bits[(i - base) >> 5] >> ((i - base) & 31)) & 1u;
+            unit(eta, one, &w, &s, &d);
+            int h = 0;
+            #pragma unroll
+            for (int j = 0; j < P; ++j) {{
+                const double wx = w * x[j];
+                #pragma unroll
+                for (int k = j; k < P; ++k) {{ acc[h] = fma(wx, x[k], acc[h]); ++h; }}
+            }}
+            #pragma unroll
+            for (int k = 0; k < P; ++k) acc[NH + k] = fma(s, x[k], acc[NH + k]);
+            acc[NOUT - 1] += d;
+        }}
+        __syncthreads();  // bits and n_marked are reset for the next tile
     }}
 
     // Block reduction: warp shuffles, then one partial per warp in shared memory.
@@ -136,52 +147,69 @@ def _module(p: int, link: str):
 
 
 def as_binary_csc(Y):
-    """Y as a CuPy CSC matrix with every stored value 1. Converts on the GPU."""
+    """(indptr, indices) of Y in CSC form on the GPU, as int64 and contiguous int32.
+
+    Checks that every entry is 0 or 1 (after summing duplicates and dropping stored zeros)
+    and never modifies Y. SciPy input of any dtype is accepted: duplicates are summed in its
+    own dtype on the host, then the values go to the GPU as float32 (CuPy's sparse matrices
+    hold only bool and float data). Boolean entries are 1 where any duplicate is True.
+    """
+    import cupy as cp
     import cupyx.scipy.sparse as cpsp
 
+    caller = Y
+    was_bool = Y.dtype == np.bool_
     if not cpsp.issparse(Y):
+        if Y.format not in ("csr", "csc"):
+            Y = Y.tocsr()  # sums duplicates, in Y's dtype
+        if not Y.has_canonical_format:
+            Y = Y.copy()
+            Y.sum_duplicates()
+        if Y.dtype not in (np.float32, np.float64):
+            Y = Y.astype(np.float32)
         Y = cpsp.csr_matrix(Y) if Y.format == "csr" else cpsp.csc_matrix(Y)
+    elif was_bool:
+        Y = Y.astype(cp.float32)
     Y = Y.tocsc()
+    if Y is caller and (not Y.has_canonical_format or bool((Y.data == 0).any())):
+        Y = Y.copy()
     if not Y.has_canonical_format:
         Y.sum_duplicates()
+    if was_bool:
+        Y.data = (Y.data != 0).astype(Y.data.dtype)
     if bool((Y.data == 0).any()):
         Y.eliminate_zeros()
     if bool((Y.data != 1).any()):
         raise ValueError("family='binomial' needs a 0/1 response")
-    return Y
+    if Y.shape[0] >= 2**31 - 1024:
+        raise ValueError("the sparse binomial kernel supports fewer than 2^31 observations")
+    return Y.indptr.astype(cp.int64), cp.ascontiguousarray(Y.indices, dtype=cp.int32)
 
 
-def fit_binomial_sparse(Y, X, offset, link, *, tol, max_iter, max_halving, coef_init=None):
-    """Fit every column of the binary CSC matrix Y (CuPy). X is the host design, offset (n,).
+def fit_binomial_sparse(
+    indptr, indices, n, X, offset, link, *, tol, max_iter, max_halving, coef_init=None, diverge=True
+):
+    """Fit every column of a binary CSC matrix given by (indptr, indices) with n rows.
 
-    Returns the same per-feature dict as fit_irls_block, as CuPy arrays.
+    X is the host design, offset (n,). coef_init and diverge as in fit_irls_block. Returns the
+    same per-feature dict as fit_irls_block, as CuPy arrays.
     """
     import cupy as cp
 
-    n, G = Y.shape
+    G = indptr.size - 1
     p = X.shape[1]
     nh = p * (p + 1) // 2
-    mod = _module(p, link)
-    k_pass = mod.get_function("binomial_pass")
+    k_pass = _module(p, link).get_function("binomial_pass")
+    tile_words = min(_TILE_WORDS, -(-n // 32))
 
     Xd = cp.asarray(X, dtype=cp.float64)
     XT = cp.ascontiguousarray(Xd.T)
     off = cp.asarray(offset, dtype=cp.float64).reshape(n)
-    indptr = Y.indptr.astype(cp.int64)
-    indices = Y.indices.astype(cp.int32, copy=False)
     nnz = cp.diff(indptr)
     all_zero, all_one = nnz == 0, nnz == n
+    if not diverge:
+        all_zero = all_one = cp.zeros(G, dtype=bool)
     degenerate = all_zero | all_one
-
-    # Start as fit_irls_block: least squares on link(rate) - offset, rate = each peak's mean.
-    rate = cp.clip(nnz / n, 0.5 / n, 1.0 - 0.5 / n)
-    z = Binomial(link, cp).link_fn(rate)
-    rhs = z[:, None] * Xd.sum(axis=0)[None, :] - (off @ Xd)[None, :]
-    B = cp.linalg.solve(Xd.T @ Xd, rhs.T).T.copy()
-    if coef_init is not None:
-        coef_init = cp.asarray(coef_init)
-        B = cp.where(cp.isfinite(coef_init), coef_init, B)
-
     iu = np.triu_indices(p)
 
     def evaluate(Bs, cols):
@@ -190,53 +218,90 @@ def fit_binomial_sparse(Y, X, offset, link, *, tol, max_iter, max_halving, coef_
         out = cp.empty((A, nh + p + 1))
         if A:
             Bs = cp.ascontiguousarray(Bs, dtype=cp.float64)
-            k_pass((A,), (_THREADS,), (XT, off, indptr, indices, Bs, cols.astype(cp.int32), np.int32(n), out))
+            args = (XT, off, indptr, indices, Bs, cols.astype(cp.int32), np.int32(n), np.int32(tile_words), out)
+            k_pass((A,), (_THREADS,), args, shared_mem=4 * tile_words)
         H = cp.empty((A, p, p))
         H[:, iu[0], iu[1]] = out[:, :nh]
         H[:, iu[1], iu[0]] = out[:, :nh]
         return out[:, -1].copy(), out[:, nh : nh + p].copy(), H
 
+    # Start as fit_irls_block (initial_coef): least squares on link(rate) - offset, with each
+    # peak's rate; with coef_init, the lower-deviance start per peak.
+    rate = cp.clip(nnz / n, 0.5 / n, 1.0 - 0.5 / n)
+    z = Binomial(link, cp).link_fn(rate)
+    rhs = z[:, None] * Xd.sum(axis=0)[None, :] - (off @ Xd)[None, :]
+    B = cp.linalg.solve(Xd.T @ Xd, rhs.T).T.copy()
     cols = cp.flatnonzero(~degenerate)
     dev = cp.zeros(G)
     score = cp.zeros((G, p))
     H = cp.broadcast_to(cp.eye(p), (G, p, p)).copy()
     dev[cols], score[cols], H[cols] = evaluate(B[cols], cols)
+    warm = cp.zeros(G, dtype=bool)
+    if coef_init is not None:
+        start = (B.copy(), dev.copy(), score.copy(), H.copy())  # the default start, for retries
+        coef_init = cp.asarray(coef_init, dtype=cp.float64)
+        c = cols[cp.isfinite(coef_init[cols]).all(axis=1)]
+        dev2, score2, H2 = evaluate(coef_init[c], c)
+        better = dev2 < dev[c]
+        b = c[better]
+        B[b], dev[b], score[b], H[b] = coef_init[b], dev2[better], score2[better], H2[better]
+        warm[b] = True
 
     n_iter = cp.zeros(G, dtype=cp.int32)
     status = cp.full(G, Status.MAX_ITER, dtype=cp.int8)
-    done = degenerate.copy()
-    for _ in range(max_iter):
-        idx = cp.flatnonzero(~done)
-        if idx.size == 0:
-            break
-        Ba, deva = B[idx], dev[idx]
-        step = cp.linalg.solve(H[idx], score[idx][:, :, None])[:, :, 0]
-        step = cp.where(cp.isfinite(step).all(axis=1)[:, None], step, 0.0)
-        B_new = Ba + step
-        dev_new, score_new, H_new = evaluate(B_new, idx)
 
-        slack = 1e-12 * (cp.abs(deva) + 0.1)
-        frac = cp.ones(idx.size)
-        for _ in range(max_halving):
-            worse = ~(dev_new - deva <= slack)
-            if not bool(worse.any()):
+    def iterate(done):
+        """Fisher scoring until every feature is done; updates the state arrays in place."""
+        for _ in range(max_iter):
+            idx = cp.flatnonzero(~done)
+            if idx.size == 0:
                 break
-            j = cp.flatnonzero(worse)
-            frac[j] *= 0.5
-            B_new[j] = Ba[j] + frac[j, None] * step[j]
-            dev_new[j], score_new[j], H_new[j] = evaluate(B_new[j], idx[j])
-        stalled = ~(dev_new - deva <= slack)
-        accept = ~stalled
+            Ba, deva, score_a = B[idx], dev[idx], score[idx]
+            step = cp.linalg.solve(H[idx], score_a[:, :, None])[:, :, 0]
+            finite = cp.isfinite(step).all(axis=1)
+            step = cp.where(finite[:, None], step, 0.0)
+            B_new = Ba + step
+            dev_new, score_new, H_new = evaluate(B_new, idx)
 
-        a = idx[accept]
-        B[a], dev[a], score[a], H[a] = B_new[accept], dev_new[accept], score_new[accept], H_new[accept]
-        n_iter[idx] += 1
-        converged = accept & (cp.abs(dev_new - deva) / (cp.abs(dev_new) + 0.1) < tol)
-        status[idx[converged]] = Status.CONVERGED
-        status[idx[stalled]] = Status.STALLED
-        done[idx[converged | stalled]] = True
+            slack = 1e-12 * (cp.abs(deva) + 0.1)
+            frac = cp.ones(idx.size)
+            for _ in range(max_halving):
+                worse = ~accept_step(dev_new, deva, frac, slack, cp)
+                if not bool(worse.any()):
+                    break
+                j = cp.flatnonzero(worse)
+                frac[j] *= 0.5
+                B_new[j] = Ba[j] + frac[j, None] * step[j]
+                dev_new[j], score_new[j], H_new[j] = evaluate(B_new[j], idx[j])
+            pred = (score_a * step).sum(axis=1)
+            ok = accept_step(dev_new, deva, frac, slack, cp)
+            accept, conv, stalled = step_outcome(dev_new, deva, pred, frac, ok, finite, tol, cp)
 
-    cov = cp.linalg.inv(H)  # H is at the last accepted coefficients
+            a = idx[accept]
+            B[a], dev[a], score[a], H[a] = B_new[accept], dev_new[accept], score_new[accept], H_new[accept]
+            n_iter[idx] += 1
+            status[idx[conv]] = Status.CONVERGED
+            status[idx[stalled]] = Status.STALLED
+            done[idx[conv | stalled]] = True
+
+    iterate(degenerate.copy())
+
+    # As fit_irls_block: warm-started features that stalled or ran out of iterations are
+    # refitted from the default start, keeping the lower deviance.
+    retry = cp.flatnonzero(warm & ((status == Status.STALLED) | (status == Status.MAX_ITER)))
+    if retry.size:
+        kept = (B[retry].copy(), dev[retry].copy(), score[retry].copy(), H[retry].copy(), status[retry].copy())
+        B[retry], dev[retry], score[retry], H[retry] = (a[retry] for a in start)
+        status[retry] = Status.MAX_ITER
+        done = cp.ones(G, dtype=bool)
+        done[retry] = False
+        iterate(done)
+        # Keep the warm-started fit unless the refit is lower, or as low and converged.
+        worse = (kept[1] < dev[retry]) | ((kept[1] == dev[retry]) & (status[retry] != Status.CONVERGED))
+        k = retry[worse]
+        B[k], dev[k], score[k], H[k], status[k] = (a[worse] for a in kept)
+
+    cov = inv(H, cp)  # H is at the last accepted coefficients
     B[degenerate] = cp.nan
     cov[degenerate] = cp.nan
     dev[degenerate] = 0.0

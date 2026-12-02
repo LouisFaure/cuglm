@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy import stats
 
+from ._backend import solve
+
 
 class Status:
     """Per-feature fit status, the values of GLMResult.status."""
@@ -18,6 +20,10 @@ class Status:
     STALLED = 3  # step halving could not lower the deviance; the last accepted fit is kept
     ALPHA_ZERO = 4  # dispersion_status only: no overdispersion detected, alpha set to 0
     ALL_ONE = 5  # binomial: every y is 1, the mirror of ALL_ZERO (coef and cov are NaN)
+    # dispersion_status only: the Cox-Reid adjusted likelihood kept increasing up to alpha = 1e16,
+    # so alpha was estimated without the adjustment, as glmGamPoi falls back to.
+    NO_COX_REID = 6
+    ALPHA_MAX = 7  # dispersion_status only: the likelihood still increases at alpha = 1e16
 
 
 @dataclass
@@ -89,7 +95,7 @@ class GLMResult:
         normal and chi-squared.
         """
         C = np.atleast_2d(np.asarray(contrast, dtype=np.float64))
-        if C.shape[1] != self.n_coef:
+        if C.ndim != 2 or C.shape[1] != self.n_coef:
             raise ValueError(f"contrast must have {self.n_coef} columns, got shape {C.shape}")
         est = self.coef @ C.T  # (G, k)
         var = np.einsum("ki,gij,lj->gkl", C, self.cov, C)  # (G, k, k)
@@ -101,7 +107,8 @@ class GLMResult:
             pvalue = 2.0 * dist.sf(np.abs(stat))
             return {"estimate": est[:, 0], "se": se, "stat": stat, "pvalue": pvalue}
         k = C.shape[0]
-        chi2 = np.einsum("gk,gk->g", est, np.linalg.solve(var, est[:, :, None])[:, :, 0])
+        # A singular covariance (one feature's) gives NaN for that feature only.
+        chi2 = np.einsum("gk,gk->g", est, solve(var, est[:, :, None], np)[:, :, 0])
         if gaussian:
             stat = chi2 / k
             pvalue = stats.f.sf(stat, k, self.df_resid)

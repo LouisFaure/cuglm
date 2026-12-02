@@ -6,7 +6,7 @@ alpha of each gene as a fixed dispersion, so every tool solves the same problem.
 
 import numpy as np
 import pytest
-from conftest import coef_error_in_se, load_case, rel_error
+from conftest import DEVICES, coef_error_in_se, load_case, rel_error
 
 import cuglm
 from cuglm import Status
@@ -27,13 +27,8 @@ def _fit(family, device):
     )
 
 
-@pytest.fixture(scope="module", params=["cpu", "gpu"])
+@pytest.fixture(scope="module", params=DEVICES)
 def nb_fit(request):
-    if request.param == "gpu":
-        from conftest import HAS_GPU
-
-        if not HAS_GPU:
-            pytest.skip("no CUDA device")
     return _fit("nb", request.param)
 
 

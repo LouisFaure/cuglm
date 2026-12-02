@@ -26,19 +26,31 @@ CASES = [
 def test_dispersion_matches_r(case, kwargs, rtol, device):
     r = load_case(case)
     res = cuglm.fit(COUNTS["Y"], COUNTS["X"], family="nb", size_factors=COUNTS["sf"], device=device, **kwargs)
-    ref = np.nan_to_num(r["alpha"])  # MASS gives NaN where it fails (all-zero, separated)
+    ref = r["alpha"]
+    # MASS gives NaN where glm.nb fails (the all-zero and the separated gene); those are
+    # checked separately below, not as "alpha = 0".
+    fitted = np.isfinite(ref)
 
     # Where R finds overdispersion, the same alpha. Where R's alpha is ~0 (below 1e-5),
-    # cuglm reports exactly 0: the score at alpha = 1e-8 is not positive.
-    od = ref > 1e-5
+    # cuglm reports exactly 0: no interior maximum.
+    od = fitted & (ref > 1e-5)
     np.testing.assert_allclose(res.dispersion[od], ref[od], rtol=rtol)
-    assert (res.dispersion[~od] == 0).all()
+    assert (res.dispersion[fitted & ~od] == 0).all()
+    # ALPHA_ZERO only where R's alpha is ~0, or on the separated gene where MASS fails.
     assert set(np.flatnonzero(res.dispersion_status == Status.ALPHA_ZERO)) <= set(np.flatnonzero(~od))
+    assert res.dispersion_status[EDGE[0]] == Status.ALL_ZERO
+    assert set(res.dispersion_status[REGULAR]) <= {Status.CONVERGED, Status.ALPHA_ZERO}
 
     ok = REGULAR
     assert coef_error_in_se(res.coef[ok], r["coef"][ok], res.se[ok]) < 1e-3
     if "deviance" in r:
         np.testing.assert_allclose(res.deviance, r["deviance"], rtol=1e-5, atol=1e-8)
+    if "se" in r:  # MASS: standard errors and 2 log-likelihood at the joint MLE
+        np.testing.assert_allclose(res.se[ok], r["se"][ok], rtol=1e-5)
+        # Where theta runs off to ~1e16, MASS's twologlik loses all digits (lgamma
+        # cancellation), so compare it where MASS finds overdispersion.
+        ll = np.intersect1d(ok, np.flatnonzero(od))
+        np.testing.assert_allclose(2 * res.loglik[ll], r["twologlik"][ll], rtol=1e-8)
 
 
 def test_lrt_reuses_the_estimated_dispersion():

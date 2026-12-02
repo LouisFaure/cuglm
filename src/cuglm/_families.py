@@ -17,10 +17,10 @@ from ._backend import special
 FAMILIES = ("gaussian", "poisson", "nb", "binomial")
 LINKS = {"binomial": ("logit", "cloglog")}
 
-# R's binomial()$linkinv thresholds eta at +-30 and keeps mu in [eps, 1 - eps].
-_EPS = 2.220446049250313e-16
-_LOGIT_ETA = 30.0
-_CLOGLOG_ETA_MAX = 700.0  # R's cloglog mu.eta caps eta here
+# cloglog: exp() is evaluated on eta capped here, so m = exp(eta) stays finite (R's mu.eta caps
+# it at the same value). Below _CLOGLOG_SERIES, m / (1 - exp(-m)) is replaced by its series.
+_CLOGLOG_ETA_MAX = 700.0
+_CLOGLOG_SERIES = 1e-8
 # Log link: exp() is evaluated on eta clipped so mu stays in [1e-50, 1e50], as in glmGamPoi.
 _LOG_ETA_MIN = math.log(1e-50)
 _LOG_ETA_MAX = math.log(1e50)
@@ -135,41 +135,52 @@ class Binomial:
         rate = self.xp.clip(y.mean(axis=0, keepdims=True), 0.5 / n, 1.0 - 0.5 / n)
         return self.xp.broadcast_to(self.link_fn(rate), y.shape)
 
-    def mean(self, eta):
-        xp = self.xp
-        if self.link == "logit":
-            e = xp.clip(eta, -_LOGIT_ETA, _LOGIT_ETA)
-            return 1.0 / (1.0 + xp.exp(-e))
-        return xp.clip(-xp.expm1(-xp.exp(xp.minimum(eta, _CLOGLOG_ETA_MAX))), _EPS, 1.0 - _EPS)
+    def _terms(self, eta):
+        """Per observation: P(y = 1), the Fisher weight, the score coefficients for y = 0 and
+        y = 1 (d loglik / d eta) and -log P(y = 0), -log P(y = 1).
 
-    def weights_and_resid(self, y, eta, p):
-        """w = d^2 / v and (y - p) d / v, with d = dp/deta and v = p (1 - p).
+        The exact Bernoulli likelihood, without R's clipping of p into [eps, 1 - eps]. Clipping
+        makes the log-likelihood flat for a cell deep in a saturated tail (a y = 0 cell with a
+        large offset, say) while its score stays non-zero, so a fit could stop at a wrong point.
+        The exact likelihood is concave in eta for both links. The fitted coefficients agree
+        with R's (R's iterations also use the unclipped score); the deviance differs from R's
+        only in cells beyond the clipping point that the fit gets wrong (y = 0 at p > 1 - eps,
+        y = 1 at p < eps), where R counts -2 log(eps) = 72.1 and cuglm the exact value.
 
-        cloglog: d = m exp(-m) with m = exp(eta), so d / v = m / p, computed that way to avoid
-        the cancellation in 1 - p as p -> 1. d is floored at eps as in R (eta capped at 700).
+        logit, t = exp(-|eta|): p = 1 / (1 + exp(-eta)), w = p (1 - p) = t / (1 + t)^2,
+        scores -p and 1 - p, -log P(y = 0) = max(eta, 0) + log1p(t), -log P(y = 1) the mirror.
+        cloglog, m = exp(eta): p = 1 - exp(-m), -log P(y = 0) = m, -log P(y = 1) = log(r) - eta
+        with r = m / p, scores -m and exp(-m) r, w = m exp(-m) r. Every term is finite for
+        every finite eta: r -> 1 as m -> 0 and the weight -> 0 as m -> inf.
         """
         xp = self.xp
         if self.link == "logit":
-            v = p * (1.0 - p)
-            d = xp.maximum(v, _EPS)
-            dv = d / v
-        else:
-            m = xp.exp(xp.minimum(eta, _CLOGLOG_ETA_MAX))
-            d = xp.maximum(m * xp.exp(-m), _EPS)
-            dv = m / p
-        return d * dv, (y - p) * dv
+            t = xp.exp(-xp.abs(eta))
+            r = 1.0 / (1.0 + t)
+            p = xp.where(eta >= 0, r, t * r)
+            l1 = xp.log1p(t)
+            nlq = xp.maximum(eta, 0.0) + l1
+            nlp = xp.maximum(-eta, 0.0) + l1
+            return p, t * r * r, -p, 1.0 - p, nlq, nlp
+        e = xp.minimum(eta, _CLOGLOG_ETA_MAX)
+        m = xp.exp(e)
+        em = xp.expm1(-m)  # -P(y = 1)
+        q = xp.where(m < 0.5, 1.0 + em, xp.exp(-m))  # P(y = 0), as the GPU kernel computes it
+        small = m < _CLOGLOG_SERIES
+        r = xp.where(small, 1.0 + 0.5 * m, m / -xp.where(small, -1.0, em))
+        return -em, m * q * r, -m, q * r, m, xp.log(r) - e
 
-    def _log_p_and_log_q(self, eta, p):
-        """log P(y = 1) and log P(y = 0), accurate in both tails."""
-        xp = self.xp
-        if self.link == "logit":
-            e = xp.clip(eta, -_LOGIT_ETA, _LOGIT_ETA)
-            return -xp.logaddexp(0.0, -e), -xp.logaddexp(0.0, e)
-        return xp.log(p), xp.log1p(-p)
+    def mean(self, eta):
+        return self._terms(eta)[0]
+
+    def weights_and_resid(self, y, eta, p):
+        """Fisher weight and score coefficient (y - p) d / v, d = dp/deta, v = p (1 - p)."""
+        _, w, s0, s1, _, _ = self._terms(eta)
+        return w, self.xp.where(y > 0, s1, s0)
 
     def deviance(self, y, eta, p):
-        lp, lq = self._log_p_and_log_q(eta, p)
-        return (-2.0 * (y * lp + (1.0 - y) * lq)).sum(axis=0)
+        _, _, _, _, nlq, nlp = self._terms(eta)
+        return 2.0 * self.xp.where(y > 0, nlp, nlq).sum(axis=0)
 
     def loglik(self, y, eta, p):
         return -0.5 * self.deviance(y, eta, p)

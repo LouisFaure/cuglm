@@ -4,7 +4,7 @@ requires = [ "hatch-vcs", "hatchling" ]
 
 [project]
 name = "cuglm"
-description = "Fit many generalized linear models on the GPU: Gaussian, Poisson and negative binomial"
+description = "Fit many generalized linear models on the GPU: Gaussian, Poisson, negative binomial and binomial"
 readme = "README.md"
 keywords = [ "GLM", "negative binomial", "Poisson", "GPU", "RAPIDS", "single-cell", "differential expression" ]
 license = "BSD-3-Clause"

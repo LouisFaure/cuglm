@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import sys
+
 import numpy as np
 import scipy.sparse as sp
 import scipy.special as np_special
@@ -45,11 +48,58 @@ def to_numpy(x):
 def is_sparse(x) -> bool:
     if sp.issparse(x):
         return True
-    try:
-        import cupyx.scipy.sparse as cpsp
-    except ImportError:
+    # A CuPy sparse matrix can only exist if cupyx.scipy.sparse is already imported; checking
+    # first keeps device="cpu" from importing CuPy.
+    if "cupyx.scipy.sparse" not in sys.modules:
         return False
-    return cpsp.issparse(x)
+    return sys.modules["cupyx.scipy.sparse"].issparse(x)
+
+
+def solve(A, B, xp):
+    """Batched solve of A X = B. A singular system gives NaN in its row of the batch.
+
+    NumPy raises for the whole batch if any matrix is singular; this falls back to one solve
+    per matrix so the other features keep their results. CuPy does not raise; a singular
+    factorisation yields non-finite values, which callers check.
+    """
+    if xp is not np:
+        return xp.linalg.solve(A, B)
+    try:
+        return np.linalg.solve(A, B)
+    except np.linalg.LinAlgError:
+        out = np.full(np.broadcast_shapes(A.shape[:-1] + (1,), B.shape), np.nan)
+        for g in range(A.shape[0]):
+            with contextlib.suppress(np.linalg.LinAlgError):
+                out[g] = np.linalg.solve(A[g], B[g])
+        return out
+
+
+def inv(A, xp):
+    """Batched inverse; singular matrices give NaN (see solve)."""
+    if xp is not np:
+        return xp.linalg.inv(A)
+    return solve(A, np.broadcast_to(np.eye(A.shape[-1]), A.shape), np)
+
+
+def can_diverge(X) -> bool:
+    """Whether some direction v has X v < 0 in every row, so eta -> -inf everywhere.
+
+    Only then does an all-zero response (or, with -v, an all-one binomial response) have its
+    likelihood supremum at infinity. Without such a direction, for instance a design with no
+    intercept whose column changes sign, the MLE is finite and the feature is fitted.
+    """
+    if (np.all(X > 0, axis=0) | np.all(X < 0, axis=0)).any():
+        return True
+    if not np.abs(X).sum(axis=1).all():  # an all-zero row has X v = 0 for every v
+        return False
+    from scipy.optimize import linprog
+
+    # Scaling columns and then rows changes no sign of X v (v rescales with the columns), and
+    # keeps HiGHS from treating small entries as zero. Its answer is then checked.
+    Xs = X / np.abs(X).max(axis=0)
+    Xs = Xs / np.abs(Xs).max(axis=1, keepdims=True)
+    res = linprog(np.zeros(X.shape[1]), A_ub=Xs, b_ub=-np.ones(X.shape[0]), bounds=(None, None), method="highs")
+    return res.status == 0 and bool((Xs @ res.x < 0).all())
 
 
 class FeatureMatrix:

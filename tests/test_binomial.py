@@ -135,6 +135,6 @@ def test_sparse_gpu_kernel_matches_dense_path(link):
         np.testing.assert_allclose(lrt["stat"], lrt_ref["stat"], atol=1e-9)
 
 
-def test_sparse_input_must_be_binary():
+def test_sparse_input_must_be_binary(device):
     with pytest.raises(ValueError, match="0/1"):
-        _fit("logit", Y=sp.csr_matrix(Y * 2), device="gpu" if HAS_GPU else "cpu")
+        _fit("logit", Y=sp.csr_matrix(Y * 2), device=device)

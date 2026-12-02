@@ -41,6 +41,11 @@ sparse matrix. `X` is observations × coefficients.
   Cox-Reid adjusted by default.
 - `"mle"`: the joint maximum likelihood of α and the coefficients, as `MASS::glm.nb`.
 
+`res.dispersion_status` says how each α was found (`cuglm.Status`): `CONVERGED`, `ALPHA_ZERO`
+(no overdispersion, α = 0), `NO_COX_REID` (the adjusted likelihood grows without bound, or
+cannot be computed because XᵀWX is singular, so α is estimated without the adjustment, as
+glmGamPoi does), `ALPHA_MAX`, `STALLED` or `MAX_ITER`.
+
 ### Binarized peaks
 
 ```python
@@ -52,15 +57,25 @@ With `link="cloglog"`, P(y = 1) = 1 − exp(−exp(η)): the probability that a 
 log-mean η is nonzero. If peaks are binarized counts, this is the exact model for them, and
 log(size factors) enters as an offset just as for counts. Logit is R's default binomial link.
 
-A sparse `Y` on the GPU goes through a fused CUDA kernel that never densifies `Y`. For each peak,
-one pass over all cells handles y = 0, and a second pass over the peak's nonzero cells adds the
-y = 1 terms. On an RTX PRO 6000 (Blackwell), 100,000 cells × 300,000 peaks at 3.6% density
-(1.1e9 nonzeros) fits in about 12 s, and the likelihood ratio test for one coefficient takes
-another 7 s (`benchmarks/binary_peaks.py`).
+cuglm uses the exact Bernoulli likelihood, where R's `glm` clips p into [ε, 1 − ε]. The two agree
+except for a cell deep in a saturated tail that the fit gets wrong, such as a 0 in a cell with a
+very large size factor under cloglog. There the clipped likelihood is flat while the score is
+not, and R can stop at a wrong fit; cuglm finds the MLE. The deviance of such a cell is its exact
+value, not R's −2 log ε = 72.1.
 
-Peaks that are all 0 or all 1 get NaN coefficients (status `ALL_ZERO` / `ALL_ONE`). When a
-group has no 1s at all (common in sparse data), that group's coefficient diverges, as in R. The
-deviance and the LRT are still valid, but the Wald test is not.
+A sparse `Y` on the GPU (SciPy or CuPy, any 0/1 dtype) goes through a fused CUDA kernel that
+never densifies `Y`. For each peak, it marks the peak's nonzero cells in a bitmap in shared
+memory, then makes one pass over all cells. On an RTX PRO 6000 (Blackwell), 100,000 cells ×
+300,000 peaks at 3.6% density (1.1e9 nonzeros) fits in 12 s (logit) or 14 s (cloglog), and the
+likelihood ratio test for one coefficient takes another 10 to 12 s (`benchmarks/binary_peaks.py`).
+The kernel needs one offset shared by all peaks and at most 12 coefficients; otherwise cuglm
+warns and falls back to dense blocks.
+
+Peaks that are all 0 or all 1 get NaN coefficients (status `ALL_ZERO` / `ALL_ONE`), when the
+design can send every η to ±∞ (it can whenever it has an intercept). When a group has no 1s at
+all, or the 1s are separated along a covariate (both common in sparse data), a coefficient
+diverges, as in R. The deviance and the LRT stay usable; the Wald test does not. Under complete
+separation the fit may stop at `max_iter` (status `MAX_ITER`) as the deviance creeps toward 0.
 
 ## Install
 
@@ -75,8 +90,12 @@ uv run pytest
 ```
 
 The reference values in `tests/data/r` come from R (glm, MASS, glmGamPoi, edgeR, DESeq2). R is
-not needed to run the tests.
+not needed to run the tests. To rebuild them, see `tests/oracle/README.md`.
+
+## Benchmark
+
+GPU only. It simulates an ATAC-like binary matrix on the GPU and fits it:
 
 ```bash
-python -u benchmarks/binary_peaks.py --cells 100000 --peaks 300000 --lrt   # GPU only
-``` To rebuild them, see `tests/oracle/README.md`.
+python -u benchmarks/binary_peaks.py --cells 100000 --peaks 300000 --lrt
+```
