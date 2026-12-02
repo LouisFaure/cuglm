@@ -98,11 +98,11 @@ def fit(
     if family == "binomial" and link is None:
         link = "logit"
     xp = get_xp(device)
-    if not tol > 0:
-        raise ValueError("tol must be positive")
+    if not 0 < tol < np.inf:
+        raise ValueError("tol must be positive and finite")
     if max_iter < 0 or max_halving < 0:
         raise ValueError("max_iter and max_halving must be >= 0")
-    if batch_size is not None and batch_size < 1:
+    if batch_size is not None and (not isinstance(batch_size, int | np.integer) or batch_size < 1):
         raise ValueError("batch_size must be a positive integer")
     opts = {"device": device, "tol": tol, "max_iter": max_iter, "max_halving": max_halving, "batch_size": batch_size}
     if len(getattr(Y, "shape", ())) != 2:
@@ -122,11 +122,20 @@ def fit(
     if n_obs <= n_coef:
         raise ValueError(f"need more observations ({n_obs}) than coefficients ({n_coef})")
 
+    # Every fit runs on Q of X = QR (orthonormal columns), and coefficients are mapped back at
+    # the end: beta = R^-1 beta_Q, cov = R^-1 cov_Q R^-T. Fisher scoring is invariant to the
+    # change of basis, but X^T W X is then as well conditioned as W allows, whatever the
+    # scaling, centring or near-collinearity of the columns of X, and the step cap's bound on
+    # max |Q step| (_solvers.cap_step) is tight.
+    Q_host, R_host = np.linalg.qr(X_host)
+    R_inv = np.linalg.inv(R_host)
+
     offset_host = _offset(offset, size_factors, n_obs, n_features)
     if coef_init is not None:
         coef_init = np.asarray(to_numpy(coef_init), dtype=np.float64)
         if coef_init.shape != (n_features, n_coef):
             raise ValueError(f"coef_init must be (n_features, n_coef) = {(n_features, n_coef)}, got {coef_init.shape}")
+        coef_init = coef_init @ R_host.T  # in the Q basis
     alpha_host, method = _dispersion(family, dispersion, n_features)
     if method is None and cox_reid is not None:
         raise ValueError("cox_reid only applies when the dispersion is estimated")
@@ -136,7 +145,11 @@ def fit(
     if method is not None:
         alpha_host = np.empty(n_features)
         # Per feature: 1 / mean(exp(offset)), through log-sum-exp so that no exp overflows.
-        log_mean = logsumexp(offset_host, axis=0) - np.log(n_obs)
+        # "mle" centres the offsets first, so that its starting alpha (moment_dispersion) does
+        # not depend on the scale of the size factors, which the intercept absorbs; started
+        # at alpha = 0, the alternation can miss a maximum that the Poisson means hide.
+        off_m = offset_host - offset_host.mean(axis=0) if method == "mle" else offset_host
+        log_mean = logsumexp(off_m, axis=0) - np.log(n_obs)
         xim = np.exp(-np.clip(log_mean, -700.0, 700.0))
     # Whether an all-zero (all-one) feature has its MLE at infinity; else it is fitted.
     diverge = family != "gaussian" and can_diverge(X_host)
@@ -146,10 +159,10 @@ def fit(
         if offset_host.shape[1] == 1 and n_coef <= MAX_COEF:
             indptr, indices = as_binary_csc(Y)
             res = fit_binomial_sparse(
-                indptr, indices, n_obs, X_host, offset_host[:, 0], link,
+                indptr, indices, n_obs, Q_host, offset_host[:, 0], link,
                 tol=tol, max_iter=max_iter, max_halving=max_halving, coef_init=coef_init, diverge=diverge,
             )  # fmt: skip
-            out = {key: to_numpy(value) for key, value in res.items()}
+            out = _to_x_basis({key: to_numpy(value) for key, value in res.items()}, R_inv)
             return _result(Y, X_host, family, link, None, offset_host, out, None, opts)
         warnings.warn(
             f"the sparse binomial kernel needs one offset for all features and at most {MAX_COEF} coefficients; "
@@ -158,8 +171,10 @@ def fit(
         )
 
     Ym = FeatureMatrix(Y, xp)
-    Xd = asarray(X_host, xp)
-    X_outer = (Xd[:, :, None] * Xd[:, None, :]).reshape(n_obs, n_coef * n_coef)
+    Xd = asarray(Q_host, xp)
+    # X^T W X for every feature as one GEMM needs the (n_obs, p^2) outer products; the
+    # Gaussian fit does not.
+    X_outer = None if family == "gaussian" else (Xd[:, :, None] * Xd[:, None, :]).reshape(n_obs, n_coef * n_coef)
     if batch_size is None:
         batch_size = default_batch_size(n_obs, n_features, xp)
 
@@ -202,7 +217,14 @@ def fit(
         for key, value in res.items():
             out[key][start:stop] = to_numpy(value)
 
-    return _result(Y, X_host, family, link, alpha_host, offset_host, out, disp_status, opts)
+    return _result(Y, X_host, family, link, alpha_host, offset_host, _to_x_basis(out, R_inv), disp_status, opts)
+
+
+def _to_x_basis(out, R_inv):
+    """Coefficients and covariances fitted on Q, mapped back to the columns of X."""
+    out["coef"] = out["coef"] @ R_inv.T
+    out["cov"] = R_inv @ out["cov"] @ R_inv.T
+    return out
 
 
 def _result(Y, X, family, link, alpha, offset, out, disp_status, opts):
@@ -240,6 +262,9 @@ _DISP_TOL = 1e-10  # convergence of log(alpha) in the per-feature Newton search
 _DISP_MAX_ITER = 200
 _JOINT_TOL = 1e-8  # "mle": stop alternating when log(alpha) moves less than this
 _JOINT_MAX_ITER = 100
+# "mle": also stop when the joint log-likelihood changes by less than this times tol, relative
+# (the likelihood is quadratic in log(alpha) near its maximum, so tol itself stops early).
+_JOINT_OBJ_TOL = 1e-6
 
 
 def _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, xp):
@@ -247,11 +272,15 @@ def _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, 
 
     "glmgampoi": fit at the moment estimate, estimate alpha at those means, refit.
     "mle": keep alternating for the features whose log(alpha) still moves by more than
-    _JOINT_TOL; those still moving after _JOINT_MAX_ITER rounds get status MAX_ITER. The
+    _JOINT_TOL and whose joint (adjusted) log-likelihood still changes by more than
+    _JOINT_OBJ_TOL times the fit's tol, relative; those still moving after _JOINT_MAX_ITER
+    rounds get status MAX_ITER, at the round with the highest joint likelihood. The
     alternation can end at a local maximum; where the Poisson fit (alpha = 0) has the higher
-    (adjusted) likelihood, it is returned instead, with status ALPHA_ZERO.
+    likelihood (adjusted, unless the estimate is NO_COX_REID), it is returned instead, with
+    status ALPHA_ZERO.
     n_iter is the total number of Fisher-scoring iterations over all the fits.
     """
+    p = Xd.shape[1]
 
     def solve(cols, alpha, B_init):
         Y = Yb if cols is None else Yb[:, cols]
@@ -265,6 +294,22 @@ def _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, 
             global_check=method == "mle",
         )  # fmt: skip
 
+    def joint(cols, mu, alpha, dstat):
+        """Log-likelihood at the fitted means, with the Cox-Reid term unless NO_COX_REID."""
+        Y = Yb[:, cols]
+        obj = objective(Y, mu, alpha, X_outer, p, cr_factor, xp)
+        plain = xp.flatnonzero(dstat == Status.NO_COX_REID) if cr_factor else xp.zeros(0, dtype=xp.int64)
+        if plain.size:
+            obj[plain] = objective(Y[:, plain], mu[:, plain], alpha[plain], X_outer, p, 0.0, xp)
+        return obj
+
+    def put(cols, r):
+        for key, value in r.items():
+            if key == "mu":
+                res["mu"][:, cols] = value
+            elif key != "n_iter":
+                res[key][cols] = value
+
     res = solve(None, moment_dispersion(Yb, xim, xp), B_init)
     total = res["n_iter"].copy()
     alpha, _, dstat = estimate(None, res["mu"])
@@ -274,39 +319,49 @@ def _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, 
         res["n_iter"] = total
         return alpha, res, dstat
 
-    active = xp.arange(Yb.shape[1])
+    G = Yb.shape[1]
+    every = xp.arange(G)
+    obj = joint(every, res["mu"], alpha, dstat)
+    best = (obj.copy(), alpha.copy(), res["coef"].copy(), dstat.copy())
+    active = every
     for _ in range(_JOINT_MAX_ITER - 1):
         a_new, _, d_new = estimate(active, res["mu"][:, active])
         r = solve(active, a_new, res["coef"][active])
         total[active] += r["n_iter"]
+        o_new = joint(active, r["mu"], a_new, d_new)
         moved = xp.abs(xp.log(xp.maximum(a_new, 1e-300)) - xp.log(xp.maximum(alpha[active], 1e-300)))
-        alpha[active] = a_new
-        dstat[active] = d_new
-        for key, value in r.items():
-            if key == "mu":
-                res["mu"][:, active] = value
-            else:
-                res[key][active] = value
-        active = active[moved > _JOINT_TOL]
+        changed = xp.abs(o_new - obj[active]) / (xp.abs(o_new) + 0.1)
+        alpha[active], dstat[active], obj[active] = a_new, d_new, o_new
+        put(active, r)
+        up = o_new > best[0][active]
+        k = active[up]
+        best[0][k], best[1][k], best[2][k], best[3][k] = o_new[up], a_new[up], r["coef"][up], d_new[up]
+        # o_new is NaN where the fit failed: such features stop moving.
+        active = active[(moved > _JOINT_TOL) & (changed >= _JOINT_OBJ_TOL * fit_opts["tol"])]
         if active.size == 0:
             break
     else:
+        # Still moving: return the round with the highest joint likelihood.
+        back = active[best[0][active] > obj[active]]
+        if back.size:
+            r = solve(back, best[1][back], best[2][back])
+            total[back] += r["n_iter"]
+            alpha[back] = best[1][back]
+            put(back, r)
         dstat[active] = Status.MAX_ITER
 
     cand = xp.flatnonzero(alpha > 0)
     if cand.size:
         pois = solve(cand, xp.zeros(cand.size), res["coef"][cand])
         total[cand] += pois["n_iter"]
-        p = Xd.shape[1]
-        obj = objective(Yb[:, cand], res["mu"][:, cand], alpha[cand], X_outer, p, cr_factor, xp)
-        obj0 = objective(Yb[:, cand], pois["mu"], xp.zeros(cand.size), X_outer, p, cr_factor, xp)
-        swap = obj0 > obj + _TIE * (xp.abs(obj) + 1.0)
+        obj = joint(cand, res["mu"][:, cand], alpha[cand], dstat[cand])
+        obj0 = joint(cand, pois["mu"], xp.zeros(cand.size), dstat[cand])
+        # NaN-safe: a non-finite adjusted likelihood (singular X^T W X) loses to a finite one.
+        ref = xp.where(xp.isfinite(obj), xp.abs(obj), xp.abs(obj0))
+        finite0 = xp.isfinite(obj0)
+        swap = finite0 & ((obj0 > obj + _TIE * (ref + 1.0)) | ~xp.isfinite(obj))
         k = cand[swap]
-        for key, value in pois.items():
-            if key == "mu":
-                res["mu"][:, k] = value[:, swap]
-            elif key != "n_iter":
-                res[key][k] = value[swap]
+        put(k, {key: (v[:, swap] if key == "mu" else v[swap]) for key, v in pois.items()})
         alpha[k] = 0.0
         dstat[k] = Status.ALPHA_ZERO
     res["n_iter"] = total

@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 
 from ._backend import solve, special
-from ._families import nb_loglik
+from ._families import nb_loglik, power_sums
 from ._result import Status
 
 ALPHA_MIN = 1e-8  # below this, "no overdispersion" (glmGamPoi's far-left test point)
@@ -58,19 +58,6 @@ def _g_terms(x, xp):
     return xp.where(small, g_series, g_direct), xp.where(small, xg1_series, xg1_direct)
 
 
-def _power_sums(y):
-    """P_j = sum_{k=0}^{y-1} k^j for j = 1..6 (Faulhaber), as polynomials in m = y - 1."""
-    m = y - 1.0
-    m1 = m * (m + 1.0)
-    p1 = m1 / 2.0
-    p2 = m1 * (2.0 * m + 1.0) / 6.0
-    p3 = p1 * p1
-    p4 = p2 * (3.0 * m * m + 3.0 * m - 1.0) / 5.0
-    p5 = m1 * m1 * (2.0 * m * m + 2.0 * m - 1.0) / 12.0
-    p6 = p2 * (3.0 * m**4 + 6.0 * m**3 - 3.0 * m + 1.0) / 7.0
-    return p1, p2, p3, p4, p5, p6
-
-
 def _d_terms(y, alpha, xp):
     """D(y, alpha) and alpha dD/dalpha.
 
@@ -86,7 +73,7 @@ def _d_terms(y, alpha, xp):
     d_series = xp.zeros_like(z)
     ad1_series = xp.zeros_like(z)
     a_pow = a
-    for j, p in enumerate(_power_sums(y), start=1):
+    for j, p in enumerate(power_sums(y), start=1):
         term = a_pow * p * (1.0 if j % 2 else -1.0)
         d_series = d_series + term
         ad1_series = ad1_series + j * term
@@ -146,7 +133,12 @@ def objective(Y, mu, alpha, X_outer, p, cr_factor, xp):
 # (four per decade) is refined by the search and then compared with alpha = 0, to catch an
 # interior maximum beyond a dip.
 _GRID = tuple(math.log(10.0) * k / 4 for k in range(-24, 33))
-_TIE = 1e-10  # relative margin by which alpha > 0 must beat alpha = 0
+# Relative margin by which the joint fit at alpha > 0 must beat the Poisson fit to be kept
+# (_fit._estimate); within it, alpha = 0.
+_TIE = 1e-10
+# Relative margin by which a grid point must rise above a neighbour to count as a peak: the
+# likelihood is flat to rounding as alpha -> 0.
+_NOISE = 1e-12
 
 
 def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp, global_check=False):
@@ -179,6 +171,7 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
     lo = xp.full(G, _U_LO)
     hi = xp.full(G, _U_HI)
 
+    jj = xp.zeros(0, dtype=xp.int64)  # features searched from a grid peak
     if global_check and bool(no_od.any()):
         j = xp.flatnonzero(no_od)
         Yj, muj = Y[:, j], mu[:, j]
@@ -191,7 +184,8 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
         # (_fit._estimate). No such maximum: the likelihood falls from alpha = 0, alpha stays 0.
         left = xp.concatenate([xp.full((1, j.size), xp.inf), obj[:-1]])
         right = xp.concatenate([obj[1:], xp.full((1, j.size), -xp.inf)])
-        peak = (obj >= left) & (obj >= right) & xp.isfinite(obj)
+        rise = obj - xp.minimum(left, right)
+        peak = (obj >= left) & (obj >= right) & xp.isfinite(obj) & (rise > _NOISE * (xp.abs(obj) + 1.0))
         peak[0] = False
         k = xp.argmax(xp.where(peak, obj, -xp.inf), axis=0)
         has = peak.any(axis=0)
@@ -200,6 +194,7 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
         u[jj] = grid[kk]
         lo[jj] = xp.where(kk > 0, grid[xp.maximum(kk - 1, 0)], _U_LO)
         hi[jj] = xp.where(kk < len(_GRID) - 1, grid[xp.minimum(kk + 1, len(_GRID) - 1)], _U_HI)
+        grid_lo, grid_hi = lo[jj].copy(), hi[jj].copy()
 
     status[all_zero] = Status.ALL_ZERO
     status[no_od] = Status.ALPHA_ZERO
@@ -207,6 +202,20 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
     todo = ~(all_zero | no_od | bad)
     n_iter = _search(Y, mu, u, lo, hi, todo, status, X, X_outer, cr_factor, tol, max_iter, xp)
     alpha = xp.where(todo, xp.exp(u), 0.0)
+
+    if jj.size:
+        # A grid peak whose search ends on the edge of its bracket, with the score still
+        # pointing out of it, was no maximum of the likelihood (rounding on the grid): alpha = 0.
+        at_lo = u[jj] - grid_lo < tol
+        at_hi = (grid_hi - u[jj] < tol) & (grid_hi < _U_HI)
+        edge = (at_lo | at_hi) & (status[jj] == Status.CONVERGED)
+        if bool(edge.any()):
+            e = jj[edge]
+            s_e, _ = score_and_hessian(Y[:, e], mu[:, e], alpha[e], X, X_outer, cr_factor, xp)
+            out = xp.where(at_lo[edge], s_e < 0, s_e > 0)
+            alpha[e[out]] = 0.0
+            status[e[out]] = Status.ALPHA_ZERO
+            todo[e[out]] = False
 
     at_max = todo & (u > _U_HI - 1e-3)
     # With the adjustment, a search that ran to ALPHA_MAX or stalled (a singular X^T W X) is

@@ -41,12 +41,23 @@ sparse matrix. `X` is observations × coefficients.
   Cox-Reid adjusted by default.
 - `"mle"`: the joint maximum likelihood of α and the coefficients, as `MASS::glm.nb`. Where the
   alternation between the two ends at a local maximum below the Poisson fit, cuglm returns the
-  Poisson fit (α = 0), which MASS does not.
+  Poisson fit (α = 0), which MASS does not. The estimate does not depend on the scale of the
+  size factors.
+
+On genes with only 1 to 5 nonzero cells, `"glmgampoi"` can differ from glmGamPoi by more than
+10×. The likelihood in α is nearly flat there, and glmGamPoi itself is erratic on such genes
+(for example α = 39501 with a coefficient of −393). On genes with more counts, the two agree
+to within 1%.
 
 `res.dispersion_status` says how each α was found (`cuglm.Status`): `CONVERGED`, `ALPHA_ZERO`
 (no overdispersion, α = 0), `NO_COX_REID` (the adjusted likelihood grows without bound, or
 cannot be computed because XᵀWX is singular, so α, possibly 0, is estimated without the
 adjustment, as glmGamPoi does), `ALPHA_MAX`, `STALLED` or `MAX_ITER`.
+
+`res.status` is `SINGULAR` for a fit that converged where the Fisher information is singular to
+rounding. This happens when cells deep in a saturated tail leave a combination of coefficients
+unidentified. Such a fit has NaN `cov`, `se` and Wald tests. The deviance and `lrt()` stay valid,
+because the likelihood is still maximised.
 
 ### Binarized peaks
 

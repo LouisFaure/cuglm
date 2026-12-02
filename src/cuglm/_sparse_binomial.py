@@ -20,10 +20,9 @@ from functools import cache
 
 import numpy as np
 
-from ._backend import inv
 from ._families import Binomial
 from ._result import Status
-from ._solvers import accept_step, cap_step, least_squares, step_outcome
+from ._solvers import accept_step, cap_step, covariance, least_squares, newton_step, refit_is_better, step_outcome
 
 MAX_COEF = 12  # per-thread accumulators: p (p + 1) / 2 + p + 1 doubles
 _THREADS = 256
@@ -259,10 +258,7 @@ def fit_binomial_sparse(
             if idx.size == 0:
                 break
             Ba, deva, score_a = B[idx], dev[idx], score[idx]
-            newton = cp.linalg.solve(H[idx], score_a[:, :, None])[:, :, 0]
-            finite = cp.isfinite(newton).all(axis=1)
-            newton = cp.where(finite[:, None], newton, 0.0)
-            pred = (score_a * newton).sum(axis=1)
+            newton, finite, pred = newton_step(H[idx], score_a, cp)
             step, capped = cap_step(newton, Ba, x_max, cp)
             B_new = Ba + step
             dev_new, score_new, H_new = evaluate(B_new, idx)
@@ -299,12 +295,12 @@ def fit_binomial_sparse(
         done = cp.ones(G, dtype=bool)
         done[retry] = False
         iterate(done)
-        # Keep the warm-started fit unless the refit is lower, or as low and converged.
-        worse = (kept[1] < dev[retry]) | ((kept[1] == dev[retry]) & (status[retry] != Status.CONVERGED))
+        worse = ~refit_is_better(dev[retry], status[retry], kept[1], kept[4], tol, cp)
         k = retry[worse]
         B[k], dev[k], score[k], H[k], status[k] = (a[worse] for a in kept)
 
-    cov = inv(H, cp)  # H is at the last accepted coefficients
+    H[degenerate] = cp.eye(p)
+    cov = covariance(H, status, cp)  # H is at the last accepted coefficients
     B[degenerate] = cp.nan
     cov[degenerate] = cp.nan
     dev[degenerate] = 0.0

@@ -26,47 +26,100 @@ _LOG_ETA_MIN = math.log(1e-50)
 _LOG_ETA_MAX = math.log(1e50)
 
 
-def _y_log_y_over_mu(y, mu, xp):
-    """y * log(y / mu), with 0 * log(0) = 0."""
-    safe_y = xp.where(y > 0, y, 1.0)
-    return xp.where(y > 0, y * (xp.log(safe_y) - xp.log(mu)), 0.0)
+# alpha below this is Poisson: 1 / alpha overflows, and the NB terms differ from the Poisson
+# ones by less than rounding long before.
+_ALPHA_POISSON = 1e-300
+# Corrections to the Poisson log-likelihood (nb_loglik): series below these values of
+# alpha max(y, 1) and of x = alpha mu.
+_Z_SERIES = 1e-2
+_X_SERIES = 1e-3
 
 
-def nb_deviance(y, mu, alpha, xp):
+def power_sums(y):
+    """P_j = sum_{k=0}^{y-1} k^j for j = 1..6 (Faulhaber), as polynomials in m = y - 1."""
+    m = y - 1.0
+    m1 = m * (m + 1.0)
+    p1 = m1 / 2.0
+    p2 = m1 * (2.0 * m + 1.0) / 6.0
+    p3 = p1 * p1
+    p4 = p2 * (3.0 * m * m + 3.0 * m - 1.0) / 5.0
+    p5 = m1 * m1 * (2.0 * m * m + 2.0 * m - 1.0) / 12.0
+    p6 = p2 * (3.0 * m**4 + 6.0 * m**3 - 3.0 * m + 1.0) / 7.0
+    return p1, p2, p3, p4, p5, p6
+
+
+def _log_mu(mu, log_mu, xp):
+    """(log mu, mu): from log_mu (eta, kept within +-700 so exp stays finite) when given."""
+    if log_mu is None:
+        return xp.log(mu), mu
+    lm = xp.clip(log_mu, -700.0, 700.0)
+    return lm, xp.exp(lm)
+
+
+def nb_deviance(y, mu, alpha, xp, log_mu=None):
     """Sum over observations of the NB unit deviance; alpha = 0 gives the Poisson deviance.
 
     d = 2 [ y log(y/mu) - (y + 1/alpha) log((1 + alpha y) / (1 + alpha mu)) ]
     The second term is computed as (y + 1/alpha) * (log1p(alpha y) - log1p(alpha mu)), which keeps
-    full relative precision as alpha -> 0 (it tends to y - mu).
+    full relative precision as alpha -> 0 (it tends to y - mu). With log_mu (the linear
+    predictor), mu is taken from it rather than from the clipped mean, so that the deviance
+    keeps falling past mu = 1e50 and the fit does not stop on a flat stretch.
     """
+    lm, mu = _log_mu(mu, log_mu, xp)
     a = alpha[None, :]
-    poisson = a == 0
+    poisson = a < _ALPHA_POISSON
     a_safe = xp.where(poisson, 1.0, a)
-    nb_term = (y + 1.0 / a_safe) * (xp.log1p(a_safe * y) - xp.log1p(a_safe * mu))
+    log1p_amu = xp.logaddexp(0.0, xp.log(a_safe) + lm)  # log1p(alpha mu), without overflow
+    nb_term = (y + 1.0 / a_safe) * (xp.log1p(a_safe * y) - log1p_amu)
     second = xp.where(poisson, y - mu, nb_term)
-    unit = 2.0 * (_y_log_y_over_mu(y, mu, xp) - second)
+    safe_y = xp.where(y > 0, y, 1.0)
+    unit = 2.0 * (xp.where(y > 0, y * (xp.log(safe_y) - lm), 0.0) - second)
     return xp.maximum(unit, 0.0).sum(axis=0)
 
 
-def nb_loglik(y, mu, alpha, xp):
+def nb_loglik(y, mu, alpha, xp, log_mu=None):
     """Sum over observations of the NB log-likelihood; alpha = 0 gives the Poisson one.
 
-    log C(y + r - 1, y) is written as -log(y) - betaln(y, r) for y >= 1 (r = 1/alpha), which
-    avoids the cancellation in lgamma(y + r) - lgamma(r) when r is large.
+    Where alpha max(y, 1) < 1e-2 and x = alpha mu < 1e-3, it is the Poisson log-likelihood
+    plus a correction that vanishes with alpha,
+        sum_{k<y} log1p(k alpha)  -  y log1p(x)  +  mu - log1p(x) / alpha,
+    each term O(alpha) and summed as power series, so that a small alpha is compared with
+    alpha = 0 without rounding noise. Elsewhere, with r = 1/alpha,
+        -log(y) - betaln(y, r)  -  r log1p(x)  -  y log1p(1/x),
+    where the binomial coefficient avoids the cancellation in lgamma(y + r) - lgamma(r).
+    log_mu as in nb_deviance.
     """
     sc = special(xp)
-    a = alpha[None, :]
-    poisson = a == 0
-    a_safe = xp.where(poisson, 1.0, a)
-    r = 1.0 / a_safe
+    lm, mu = _log_mu(mu, log_mu, xp)
     y_pos = y > 0
+    pois = xp.where(y_pos, y * lm, 0.0) - mu - sc.gammaln(y + 1.0)
+    a = alpha[None, :]
+    poisson = a < _ALPHA_POISSON
+    a = xp.where(poisson, 1.0, a)
+    t = xp.log(a) + lm  # log(x)
+    log1p_x = xp.logaddexp(0.0, t)
+    x = xp.exp(xp.minimum(t, 700.0))
+    series = (a * xp.maximum(y, 1.0) < _Z_SERIES) & (x < _X_SERIES)
+
+    # Series: sum_{k<y} log1p(k alpha) = sum_j (-1)^(j+1) alpha^j P_j(y) / j, and
+    # mu - log1p(x) / alpha = mu (x/2 - x^2/3 + x^3/4 - ...).
+    ap = xp.where(series, a, 0.0)
+    xs = xp.where(series, x, 0.0)
+    s = xp.zeros_like(lm)
+    a_pow = ap
+    for j, pj in enumerate(power_sums(y), start=1):
+        s = s + (1.0 if j % 2 else -1.0) * a_pow * pj / j
+        a_pow = a_pow * ap
+    b = mu * xs * (0.5 + xs * (-1.0 / 3.0 + xs * (0.25 + xs * (-0.2 + xs / 6.0))))
+    near_poisson = pois + s - xp.where(y_pos, y * xp.log1p(xs), 0.0) + b
+
+    r = 1.0 / xp.where(series, 1.0, a)
     y_safe = xp.where(y_pos, y, 1.0)
     log_binom = xp.where(y_pos, -xp.log(y_safe) - sc.betaln(y_safe, r), 0.0)
-    # r log(r / (r + mu)) = -r log1p(alpha mu);  y log(mu / (r + mu)) = y [log(alpha mu) - log1p(alpha mu)]
-    l1p = xp.log1p(a_safe * mu)
-    nb = log_binom - r * l1p + xp.where(y_pos, y * (xp.log(a_safe * mu) - l1p), 0.0)
-    pois = xp.where(y_pos, y * xp.log(mu), 0.0) - mu - sc.gammaln(y + 1.0)
-    return xp.where(poisson, pois, nb).sum(axis=0)
+    # y log(x / (1 + x)) = -y log1p(1/x) = -y softplus(-log x)
+    direct = log_binom - r * log1p_x - xp.where(y_pos, y * xp.logaddexp(0.0, -t), 0.0)
+
+    return xp.where(poisson, pois, xp.where(series, near_poisson, direct)).sum(axis=0)
 
 
 def irls_weights(mu, alpha):
@@ -93,8 +146,8 @@ class NegativeBinomial:
         """log of each feature's rate sum(y) / sum(exp(offset)): the start at which every
         observation sits at the feature's mean (see _solvers.initial_coef)."""
         xp = self.xp
-        exposure = xp.exp(xp.clip(offset, -700.0, 700.0)).sum(axis=0)
-        return xp.log(xp.maximum(y.sum(axis=0) / exposure, 1e-50))
+        # Not floored: it is a coefficient, which a large offset can take far below log(1e-50).
+        return xp.log(xp.maximum(y.sum(axis=0), 1e-300)) - special(xp).logsumexp(offset, axis=0)
 
     def mean(self, eta):
         return self.xp.exp(self.xp.clip(eta, _LOG_ETA_MIN, _LOG_ETA_MAX))
@@ -104,10 +157,10 @@ class NegativeBinomial:
         return mu / denom, (y - mu) / denom
 
     def deviance(self, y, eta, mu):
-        return nb_deviance(y, mu, self.alpha, self.xp)
+        return nb_deviance(y, mu, self.alpha, self.xp, log_mu=eta)
 
     def loglik(self, y, eta, mu):
-        return nb_loglik(y, mu, self.alpha, self.xp)
+        return nb_loglik(y, mu, self.alpha, self.xp, log_mu=eta)
 
 
 class Binomial:

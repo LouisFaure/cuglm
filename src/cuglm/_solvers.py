@@ -60,7 +60,7 @@ def fit_gaussian_block(Y, X, offset, xp):
     }
 
 
-def initial_coef(Y, X, offset, family, xp, B_init=None):
+def initial_coef(Y, X, offset, family, xp, B_init=None, use_flat=True):
     """Starting coefficients and their (eta, mu, deviance).
 
     The default start is least squares on the link of a smoothed response, one solve for all
@@ -71,7 +71,8 @@ def initial_coef(Y, X, offset, family, xp, B_init=None):
     With B_init, the same choice is made against it: a warm start far in a link's saturated
     tail (as when lrt() projects a separated full fit) can be worse than the default, and
     Newton steps from there can stall on the flat part. Rows of B_init with any NaN use the
-    default start. Also returns which features took B_init.
+    default start. Also returns which features took a start other than least squares (the
+    flat one or B_init); use_flat=False leaves the flat start out.
     """
     B, _ = least_squares(X, family.init_eta(Y) - offset, xp)  # (G, p)
     eta = X @ B.T + offset
@@ -87,15 +88,16 @@ def initial_coef(Y, X, offset, family, xp, B_init=None):
             xp.where(better[:, None], B2, B), xp.where(better[None, :], mu2, mu), xp.where(better, dev2, dev), better,
         )  # fmt: skip
 
-    flat = family.flat_eta(Y, offset)
+    other = xp.zeros(Y.shape[1], dtype=bool)
+    flat = family.flat_eta(Y, offset) if use_flat else None
     if flat is not None:
         u, _ = least_squares(X, xp.ones((X.shape[0], 1)), xp)  # coefficients of a constant
-        B, mu, dev, _ = keep_lower(B, mu, dev, flat[:, None] * u, xp.ones(Y.shape[1], dtype=bool))
-    better = xp.zeros(Y.shape[1], dtype=bool)
+        B, mu, dev, other = keep_lower(B, mu, dev, flat[:, None] * u, xp.ones(Y.shape[1], dtype=bool))
     if B_init is not None:
         rows = xp.isfinite(B_init).all(axis=1)
         B, mu, dev, better = keep_lower(B, mu, dev, xp.where(rows[:, None], B_init, B), rows)
-    return B, mu, dev, better
+        other = other | better
+    return B, mu, dev, other
 
 
 def converged(dev_new, dev_old, pred, tol, xp):
@@ -104,9 +106,12 @@ def converged(dev_new, dev_old, pred, tol, xp):
     and the two agree; where the deviance stops moving while the score does not (a step cut
     down by halving or by the cap), only the first holds and the fit carries on.
     pred must be finite and non-negative: an information matrix made indefinite by rounding
-    gives pred < 0, which says nothing about being near an optimum."""
+    gives pred < 0, which says nothing about being near an optimum. Both deviances must be
+    finite: inf - inf is NaN, but a NaN deviance must not slip through as a small change."""
     scale = xp.abs(dev_new) + 0.1
-    return (xp.abs(dev_new - dev_old) / scale < tol) & valid_pred(pred, xp) & (pred / scale < _PRED_FACTOR * tol)
+    finite = xp.isfinite(dev_new) & xp.isfinite(dev_old)
+    small = (xp.abs(dev_new - dev_old) / scale < tol) & valid_pred(pred, xp) & (pred / scale < _PRED_FACTOR * tol)
+    return finite & small
 
 
 def valid_pred(pred, xp):
@@ -122,6 +127,56 @@ _MICRO_STEP = 2.0**-10  # a step halved below this fraction that gains less than
 # the geometric growth of the coefficients under separation, where each Newton step about
 # doubles them.
 MAX_ETA_STEP = 10.0
+
+
+def newton_step(H, score, xp):
+    """Batched Newton steps H^-1 score, whether each is finite, and its predicted decrease
+    pred = score . step (half the deviance's, which is what converged() compares).
+
+    Information singular to rounding (cells deep in a saturated tail add weights below eps
+    relative to the others) makes the solve fail, or gives a step with pred < 0 that no
+    halving can make acceptable, depending on how the rounding falls. Those rows are solved
+    again with a ridge of 1e-10 times their largest diagonal entry: a long step along the
+    near-null direction, which cap_step then limits. Rows that still fail come back as zero
+    with finite False.
+    """
+    newton = solve(H, score[:, :, None], xp)[:, :, 0]
+    bad = ~valid_pred((score * newton).sum(axis=1), xp)
+    if bool(bad.any()):
+        j = xp.flatnonzero(bad)
+        Hj = H[j]
+        ridge = 1e-10 * xp.abs(xp.diagonal(Hj, axis1=1, axis2=2)).max(axis=1)
+        Hj = Hj + xp.maximum(ridge, 1e-300)[:, None, None] * xp.eye(H.shape[-1])[None]
+        newton[j] = solve(Hj, score[j][:, :, None], xp)[:, :, 0]
+    finite = xp.isfinite(newton).all(axis=1)
+    newton = xp.where(finite[:, None], newton, 0.0)
+    return newton, finite, (score * newton).sum(axis=1)
+
+
+def refit_is_better(dev_new, status_new, dev_old, status_old, tol, xp):
+    """Whether a refit replaces the fit it retries: the lower deviance, except that within the
+    convergence tolerance of each other a converged fit wins over one that is not."""
+    close = xp.abs(dev_new - dev_old) <= tol * (xp.abs(dev_old) + 0.1)
+    conv_new = (status_new == CONVERGED) | (status_new == Status.SINGULAR)
+    conv_old = (status_old == CONVERGED) | (status_old == Status.SINGULAR)
+    return xp.where(close & (conv_new != conv_old), conv_new, dev_new < dev_old)
+
+
+# Information whose smallest eigenvalue is below this times n_coef times its largest is
+# singular to rounding (on the QR basis, a well-posed fit's information is well conditioned).
+_SINGULAR_RCOND = 100 * np.finfo(np.float64).eps
+
+
+def covariance(H, status, xp):
+    """cov = H^-1 per feature, NaN where H is not numerically positive definite; status is
+    updated in place, CONVERGED -> SINGULAR there."""
+    p = H.shape[-1]
+    finite = xp.isfinite(H).all(axis=(1, 2))
+    ev = xp.linalg.eigvalsh(xp.where(finite[:, None, None], H, xp.eye(p)[None]))
+    singular = ~finite | ~(ev[:, 0] > _SINGULAR_RCOND * p * ev[:, -1])
+    cov = xp.where(singular[:, None, None], xp.nan, inv(xp.where(singular[:, None, None], xp.eye(p)[None], H), xp))
+    status[singular & (status == CONVERGED)] = Status.SINGULAR
+    return cov
 
 
 def cap_step(step, B, x_max, xp):
@@ -151,19 +206,22 @@ def step_outcome(dev_new, dev_old, pred, frac, ok, finite, tol, xp):
     """
     scale = xp.abs(dev_old) + 0.1
     accept = ok & finite
-    at_opt = finite & ~ok & valid_pred(pred, xp) & (pred / scale < tol)
+    at_opt = finite & ~ok & xp.isfinite(dev_old) & valid_pred(pred, xp) & (pred / scale < tol)
     conv = (accept & converged(dev_new, dev_old, pred, tol, xp)) | at_opt
     micro = accept & ~conv & (frac < _MICRO_STEP) & ((dev_old - dev_new) / scale < tol)
     stalled = (~accept & ~at_opt) | micro
     return accept, conv, stalled
 
 
-def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving, xp, B_init=None, diverge=True):
+def fit_irls_block(
+    Y, X, X_outer, offset, family, *, tol, max_iter, max_halving, xp, B_init=None, diverge=True, use_flat=True
+):
     """Fisher scoring for a non-Gaussian family (see _families) on one block of features.
 
     Returns the per-feature results and, under "mu", the (n_obs, G) fitted means.
     B_init warm-starts the coefficients (see initial_coef). diverge: whether the design lets
     an all-zero (all-one) response send eta to -inf (+inf); see _backend.can_diverge.
+    use_flat: whether initial_coef may take the family's flat start.
     """
     n, p = X.shape
     G = Y.shape[1]
@@ -174,7 +232,7 @@ def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving,
         all_zero = all_one = xp.zeros(G, dtype=bool)
     degenerate = all_zero | all_one
 
-    B, mu, dev, warm = initial_coef(Y, X, offset, family, xp, B_init)
+    B, mu, dev, warm = initial_coef(Y, X, offset, family, xp, B_init, use_flat)
     x_max = xp.abs(X).max(axis=0)
     n_iter = xp.zeros(G, dtype=xp.int32)
     status = xp.full(G, MAX_ITER, dtype=xp.int8)
@@ -191,10 +249,7 @@ def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving,
         w, resid = fam.weights_and_resid(Ya, X @ Ba.T + offa, mua)
         H = _batched_xtwx(X_outer, w, p)
         score = (X.T @ resid).T
-        newton = solve(H, score[:, :, None], xp)[:, :, 0]
-        finite = xp.isfinite(newton).all(axis=1)
-        newton = xp.where(finite[:, None], newton, 0.0)
-        pred = (score * newton).sum(axis=1)
+        newton, finite, pred = newton_step(H, score, xp)
         step, capped = cap_step(newton, Ba, x_max, xp)
 
         B_new = Ba + step
@@ -229,28 +284,28 @@ def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving,
         status[idx[stalled]] = STALLED
         done[idx[conv | stalled]] = True
 
-    # A warm start can still lead onto a flat stretch of the likelihood (a misclassified cell
-    # in a saturated tail) where the fit stalls. Refit those features from the default start
-    # and keep whichever fit reaches the lower deviance.
+    # A warm or flat start can still lead onto a flat stretch of the likelihood (a
+    # misclassified cell in a saturated tail) where the fit stalls. Refit those features from
+    # the least-squares start and keep the better fit (keep_better).
     retry = xp.flatnonzero(warm & ((status == STALLED) | (status == MAX_ITER)))
     if retry.size:
         r = fit_irls_block(
             Y[:, retry], X, X_outer, _offset_cols(offset, retry), family.take(retry),
-            tol=tol, max_iter=max_iter, max_halving=max_halving, xp=xp, diverge=diverge,
+            tol=tol, max_iter=max_iter, max_halving=max_halving, xp=xp, diverge=diverge, use_flat=False,
         )  # fmt: skip
-        # Ties go to the refit when it converged.
-        better = (r["deviance"] < dev[retry]) | ((r["deviance"] == dev[retry]) & (r["status"] == CONVERGED))
+        better = refit_is_better(r["deviance"], r["status"], dev[retry], status[retry], tol, xp)
         k = retry[better]
         B[k], dev[k], status[k] = r["coef"][better], r["deviance"][better], r["status"][better]
         mu[:, k] = r["mu"][:, better]
         n_iter[retry] += r["n_iter"]
 
-    # Covariance at the final fit: the inverse Fisher information (scale 1).
-    eta = X @ B.T + offset
+    # Covariance at the final fit: the inverse Fisher information (scale 1). Degenerate
+    # features (coefficients unused, possibly NaN) get eta = offset, so that nothing warns.
+    eta = X @ xp.where(degenerate[:, None], 0.0, B).T + offset
     w, _ = family.weights_and_resid(Y, eta, mu)
     H = _batched_xtwx(X_outer, w, p)
     H = xp.where(degenerate[:, None, None], xp.eye(p)[None], H)
-    cov = inv(H, xp)
+    cov = covariance(H, status, xp)
 
     loglik = family.loglik(Y, eta, mu)
     # All-zero (all-one) features: the likelihood's supremum is at mu -> 0 (p -> 1), where it is 1.

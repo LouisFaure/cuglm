@@ -25,6 +25,10 @@ class Status:
     # adjustment, as glmGamPoi falls back to. alpha may be 0.
     NO_COX_REID = 6
     ALPHA_MAX = 7  # dispersion_status only: the likelihood still increases at alpha = 1e16
+    # The fit converged, but the Fisher information there is singular to rounding (cells deep in
+    # a saturated tail leave a combination of coefficients unidentified): cov is NaN, and so
+    # are Wald tests. The likelihood is maximised, so deviance, loglik and lrt() stand.
+    SINGULAR = 8
 
 
 _NO_MLE = (Status.ALL_ZERO, Status.ALL_ONE)
@@ -57,8 +61,9 @@ class GLMResult:
         (n_features,). See Status. n_iter counts every Fisher-scoring iteration spent on the
         feature: a restart from the default start, and each refit of an estimated dispersion.
     dispersion_status
-        (n_features,) when alpha was estimated, else None. See Status; ALPHA_ZERO means the
-        score at alpha = 1e-8 was negative, so alpha was set to 0.
+        (n_features,) when alpha was estimated, else None. See Status. ALPHA_ZERO: alpha was
+        set to 0, because the score at alpha = 1e-8 was not positive ("glmgampoi"), or because
+        the Poisson fit had the higher likelihood ("mle").
     """
 
     family: str
@@ -102,7 +107,11 @@ class GLMResult:
         C = np.atleast_2d(np.asarray(contrast, dtype=np.float64))
         if C.ndim != 2 or C.shape[1] != self.n_coef:
             raise ValueError(f"contrast must have {self.n_coef} columns, got shape {C.shape}")
-        if C.shape[0] == 0 or np.linalg.matrix_rank(C) < C.shape[0]:
+        if not np.isfinite(C).all():
+            raise ValueError("contrast must be finite")
+        norms = np.linalg.norm(C, axis=1, keepdims=True)
+        # Rows scaled to unit length first: the rank's tolerance is relative to the largest row.
+        if C.shape[0] == 0 or (norms == 0).any() or np.linalg.matrix_rank(C / norms) < C.shape[0]:
             # Dependent rows test the same null with too many degrees of freedom.
             raise ValueError("contrast rows must be non-empty and linearly independent")
         est = self.coef @ C.T  # (G, k)
