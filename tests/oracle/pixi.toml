@@ -1,0 +1,16 @@
+# R environment that builds the frozen reference data in tests/data/r.
+# Not needed to run the test suite: the generated .npy files are committed.
+[workspace]
+name = "cuglm-oracle"
+channels = ["conda-forge", "bioconda"]
+platforms = ["linux-64"]
+
+[dependencies]
+r-base = "4.5.*"
+r-mass = "*"
+bioconductor-glmgampoi = "*"
+bioconductor-deseq2 = "*"
+bioconductor-edger = "*"
+
+[tasks]
+fixtures = "Rscript make_fixtures.R ../data/r"

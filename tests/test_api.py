@@ -1,0 +1,96 @@
+"""Input handling: sparse input, blocking, offsets, devices, validation."""
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from conftest import HAS_GPU, load_case
+
+import cuglm
+
+COUNTS = load_case("counts")
+Y, X, SF, ALPHA = COUNTS["Y"], COUNTS["X"], COUNTS["sf"], COUNTS["alpha_true"]
+
+
+def _nb(**kwargs):
+    kwargs.setdefault("device", "cpu")
+    return cuglm.fit(kwargs.pop("Y", Y), X, family="nb", dispersion=ALPHA, size_factors=SF, **kwargs)
+
+
+REF = _nb()
+
+
+def _same(a, b, tol=1e-12):
+    np.testing.assert_allclose(a.coef, b.coef, rtol=tol, atol=tol, equal_nan=True)
+    np.testing.assert_allclose(a.deviance, b.deviance, rtol=tol, atol=tol)
+    np.testing.assert_array_equal(a.status, b.status)
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+def test_sparse_input(fmt):
+    _same(_nb(Y=sp.csr_matrix(Y) if fmt == "csr" else sp.csc_matrix(Y)), REF)
+
+
+def test_feature_blocks_give_the_same_fit():
+    _same(_nb(batch_size=7), REF)
+
+
+def test_offset_matrix_equals_vector():
+    off = np.log(SF)
+    a = cuglm.fit(Y, X, family="nb", dispersion=ALPHA, offset=off, device="cpu")
+    b = cuglm.fit(Y, X, family="nb", dispersion=ALPHA, offset=np.repeat(off[:, None], Y.shape[1], 1), device="cpu")
+    _same(a, b)
+    _same(a, REF)
+
+
+def test_nb_with_zero_alpha_is_poisson():
+    a = cuglm.fit(Y, X, family="nb", dispersion=0.0, size_factors=SF, device="cpu")
+    b = cuglm.fit(Y, X, family="poisson", size_factors=SF, device="cpu")
+    _same(a, b)
+    np.testing.assert_allclose(a.loglik, b.loglik, rtol=1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_GPU, reason="no CUDA device")
+def test_gpu_matches_cpu():
+    import cupy as cp
+    import cupyx.scipy.sparse as cpsp
+
+    _same(_nb(device="gpu"), REF, tol=1e-9)
+    _same(_nb(Y=cp.asarray(Y), device="gpu"), REF, tol=1e-9)
+    _same(_nb(Y=cpsp.csr_matrix(cp.asarray(Y)), device="gpu"), REF, tol=1e-9)
+
+
+def test_lrt_reduced_fit_keeps_offsets_and_alpha():
+    lrt = REF.lrt(COUNTS["X_reduced"])
+    direct = cuglm.fit(Y, COUNTS["X_reduced"], family="nb", dispersion=ALPHA, size_factors=SF, device="cpu")
+    np.testing.assert_allclose(lrt["reduced"].deviance, direct.deviance, rtol=1e-12)
+    assert lrt["df"] == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"family": "nb"}, NotImplementedError),
+        ({"family": "nb", "dispersion": "estimate"}, NotImplementedError),
+        ({"family": "nb", "dispersion": -0.1}, ValueError),
+        ({"family": "poisson", "dispersion": 0.1}, ValueError),
+        ({"family": "gaussian", "dispersion": 0.1}, ValueError),
+        ({"family": "binomial"}, ValueError),
+        ({"family": "poisson", "size_factors": -SF}, ValueError),
+        ({"family": "poisson", "offset": np.zeros(3)}, ValueError),
+        ({"family": "poisson", "device": "tpu"}, ValueError),
+    ],
+)
+def test_validation(kwargs, error):
+    with pytest.raises(error):
+        cuglm.fit(Y, X, **{"device": "cpu", **kwargs})
+
+
+def test_rank_deficient_design():
+    with pytest.raises(ValueError, match="full column rank"):
+        cuglm.fit(Y, np.column_stack([X, X[:, 1]]), family="poisson", device="cpu")
+
+
+def test_negative_counts():
+    with pytest.raises(ValueError, match="non-negative"):
+        cuglm.fit(-Y, X, family="poisson", device="cpu")

@@ -1,0 +1,5 @@
+R version 4.5.3 (2026-03-11)
+MASS 7.3.66
+glmGamPoi 1.22.0
+edgeR 4.10.7
+DESeq2 1.50.2

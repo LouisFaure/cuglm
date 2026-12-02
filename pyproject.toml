@@ -1,0 +1,53 @@
+[build-system]
+build-backend = "hatchling.build"
+requires = [ "hatch-vcs", "hatchling" ]
+
+[project]
+name = "cuglm"
+description = "Fit many generalized linear models on the GPU: Gaussian, Poisson and negative binomial"
+readme = "README.md"
+keywords = [ "GLM", "negative binomial", "Poisson", "GPU", "RAPIDS", "single-cell", "differential expression" ]
+license = "BSD-3-Clause"
+authors = [ { name = "Louis Faure" } ]
+requires-python = ">=3.11"
+classifiers = [
+  "Environment :: GPU :: NVIDIA CUDA :: 12",
+  "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dynamic = [ "version" ]
+dependencies = [
+  "numpy>=2",
+  "scipy>=1.13",
+]
+optional-dependencies.rapids-cu12 = [
+  "cupy-cuda12x[ctk]>=14",
+]
+
+[dependency-groups]
+dev = [ "ruff>=0.17" ]
+test = [
+  "pytest>=9",
+  "statsmodels>=0.14.4",
+]
+
+[tool.hatch]
+version.source = "vcs"
+version.fallback-version = "0.0.0"
+build.targets.wheel.packages = [ "src/cuglm" ]
+
+[tool.uv]
+default-groups = [ "dev", "test" ]
+
+[tool.ruff]
+line-length = 120
+src = [ "src" ]
+lint.select = [ "B", "E", "F", "I", "UP", "W", "BLE", "SIM" ]
+
+[tool.pytest]
+testpaths = [ "tests" ]
+addopts = [ "--import-mode=importlib" ]
+markers = [ "gpu: needs a CUDA device and CuPy" ]
+pythonpath = [ "tests" ]
