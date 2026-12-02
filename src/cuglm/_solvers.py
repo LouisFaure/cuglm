@@ -129,25 +129,34 @@ _MICRO_STEP = 2.0**-10  # a step halved below this fraction that gains less than
 MAX_ETA_STEP = 10.0
 
 
-def newton_step(H, score, xp):
-    """Batched Newton steps H^-1 score, whether each is finite, and its predicted decrease
-    pred = score . step (half the deviance's, which is what converged() compares).
+# Ridge added to the information for every Newton step, relative to its largest diagonal
+# entry; retried at the larger value where the step still predicts no decrease.
+_RIDGE = (1e-12, 1e-8)
 
-    Information singular to rounding (cells deep in a saturated tail add weights below eps
-    relative to the others) makes the solve fail, or gives a step with pred < 0 that no
-    halving can make acceptable, depending on how the rounding falls. Those rows are solved
-    again with a ridge of 1e-10 times their largest diagonal entry: a long step along the
-    near-null direction, which cap_step then limits. Rows that still fail come back as zero
-    with finite False.
+
+def newton_step(H, score, xp):
+    """Batched Newton steps (H + r I)^-1 score, whether each is finite, and its predicted
+    decrease pred = score . step (half the deviance's, which is what converged() compares).
+
+    r is _RIDGE[0] times the largest diagonal entry of H. A well-conditioned H (on the QR
+    basis, the usual case) barely notices it, and the fixed point, score = 0, does not move.
+    But information singular to rounding (cells deep in a saturated tail, such as a patient
+    with no counts whose coefficient runs to -inf, add weights below eps relative to the
+    others) would otherwise make the solve fail, give a step with pred < 0, or fill every
+    component of the step with rounding from the null direction, so that the identified
+    coefficients stop short of their optimum by an amount that depends on the rounding
+    (which on the GPU changes with the batch of features). With the ridge, the step along a
+    near-null direction is long but finite (cap_step limits it), and the others are accurate.
+    Rows whose step still predicts no decrease are solved again at _RIDGE[1]; rows that
+    still fail come back as zero with finite False.
     """
-    newton = solve(H, score[:, :, None], xp)[:, :, 0]
+    eye = xp.eye(H.shape[-1])[None]
+    top = xp.maximum(xp.abs(xp.diagonal(H, axis1=1, axis2=2)).max(axis=1), 1e-300)[:, None, None]
+    newton = solve(H + _RIDGE[0] * top * eye, score[:, :, None], xp)[:, :, 0]
     bad = ~valid_pred((score * newton).sum(axis=1), xp)
     if bool(bad.any()):
         j = xp.flatnonzero(bad)
-        Hj = H[j]
-        ridge = 1e-10 * xp.abs(xp.diagonal(Hj, axis1=1, axis2=2)).max(axis=1)
-        Hj = Hj + xp.maximum(ridge, 1e-300)[:, None, None] * xp.eye(H.shape[-1])[None]
-        newton[j] = solve(Hj, score[j][:, :, None], xp)[:, :, 0]
+        newton[j] = solve(H[j] + _RIDGE[1] * top[j] * eye, score[j][:, :, None], xp)[:, :, 0]
     finite = xp.isfinite(newton).all(axis=1)
     newton = xp.where(finite[:, None], newton, 0.0)
     return newton, finite, (score * newton).sum(axis=1)

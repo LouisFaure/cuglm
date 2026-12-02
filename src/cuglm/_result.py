@@ -21,8 +21,9 @@ class Status:
     ALPHA_ZERO = 4  # dispersion_status only: no overdispersion detected, alpha set to 0
     ALL_ONE = 5  # binomial: every y is 1, the mirror of ALL_ZERO (coef and cov are NaN)
     # dispersion_status only: the Cox-Reid adjusted likelihood kept increasing up to alpha = 1e16,
-    # or could not be computed (singular X^T W X), so alpha was estimated without the
-    # adjustment, as glmGamPoi falls back to. alpha may be 0.
+    # or could not be computed (non-finite X^T W X), so alpha was estimated without the
+    # adjustment, as glmGamPoi falls back to. alpha may be 0. A singular X^T W X (a patient
+    # with no counts) is not a reason: the adjustment is taken on its identified directions.
     NO_COX_REID = 6
     ALPHA_MAX = 7  # dispersion_status only: the likelihood still increases at alpha = 1e16
     # The fit converged, but the Fisher information there is singular to rounding (cells deep in

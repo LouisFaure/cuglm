@@ -339,6 +339,33 @@ def test_singular_cox_reid_does_not_abort_the_batch(device):
     assert np.isfinite(res.dispersion).all()
 
 
+def test_cox_reid_with_a_silent_patient_is_its_limit(device):
+    """Genes with no counts in one patient, whose cells sit at offset -35: X^T W X is singular
+    to rounding. Its inverse and log det were rounding noise, so alpha depended on the batch,
+    differed between CPU and GPU, and fell back to NO_COX_REID or 0. The Cox-Reid term is now
+    taken on the identified directions, which is the model without those cells and that
+    coefficient: the joint estimate must match that fit."""
+    rng = np.random.default_rng(7)
+    n, G = 1500, 8
+    pat = rng.integers(0, 3, n)
+    x = rng.normal(size=n)
+    X = np.column_stack([np.ones(n), x, pat == 1, pat == 2]).astype(float)
+    sf = np.exp(rng.normal(scale=0.4, size=n))
+    a_true = np.geomspace(0.2, 2, G)
+    mu = sf[:, None] * np.exp(0.3 + 0.4 * x)[:, None]
+    Y = rng.negative_binomial(1 / a_true, 1 / (1 + a_true * mu)).astype(float)
+    Y[pat == 2] = 0.0
+    off = np.where(pat == 2, -35.0, 0.0)
+    keep = pat != 2
+    kw = {"family": "nb", "dispersion": "mle", "cox_reid": True, "device": device}
+    res = cuglm.fit(Y, X, size_factors=sf, offset=off, **kw)
+    lim = cuglm.fit(Y[keep], X[keep][:, :3], size_factors=sf[keep], **kw)
+    assert (res.status == Status.SINGULAR).all() and (res.dispersion_status == Status.CONVERGED).all()
+    np.testing.assert_allclose(res.dispersion, lim.dispersion, rtol=1e-7)
+    np.testing.assert_allclose(res.coef[:, :3], lim.coef, rtol=1e-6)
+    np.testing.assert_allclose(res.se[:, :3], lim.se, rtol=1e-6)
+
+
 def test_dispersion_series_handles_fractional_counts():
     from cuglm._dispersion import _d_terms
 

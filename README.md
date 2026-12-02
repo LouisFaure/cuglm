@@ -50,9 +50,12 @@ On genes with only 1 to 5 nonzero cells, `"glmgampoi"` can differ from glmGamPoi
 to within 1%.
 
 `res.dispersion_status` says how each α was found (`cuglm.Status`): `CONVERGED`, `ALPHA_ZERO`
-(no overdispersion, α = 0), `NO_COX_REID` (the adjusted likelihood grows without bound, or
-cannot be computed because XᵀWX is singular, so α, possibly 0, is estimated without the
-adjustment, as glmGamPoi does), `ALPHA_MAX`, `STALLED` or `MAX_ITER`.
+(no overdispersion, α = 0), `NO_COX_REID` (the adjusted likelihood grows without bound, so α,
+possibly 0, is estimated without the adjustment, as glmGamPoi does), `ALPHA_MAX`, `STALLED` or
+`MAX_ITER`. When XᵀWX is singular, for example for a gene with no counts in one patient whose
+coefficient runs to −∞, the Cox-Reid term is taken on the directions the data identify. That
+is its limit as the coefficient diverges, the same as leaving those cells and that coefficient
+out of the model.
 
 `res.status` is `SINGULAR` for a fit that converged where the Fisher information is singular to
 rounding. This happens when cells deep in a saturated tail leave a combination of coefficients

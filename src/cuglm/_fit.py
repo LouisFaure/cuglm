@@ -375,7 +375,7 @@ def _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, 
         total[cand] += pois["n_iter"]
         obj = joint(cand, res["mu"][:, cand], alpha[cand], dstat[cand])
         obj0 = joint(cand, pois["mu"], xp.zeros(cand.size), dstat[cand])
-        # NaN-safe: a non-finite adjusted likelihood (singular X^T W X) loses to a finite one.
+        # NaN-safe: a non-finite adjusted likelihood loses to a finite one.
         ref = xp.where(xp.isfinite(obj), xp.abs(obj), xp.abs(obj0))
         finite0 = xp.isfinite(obj0)
         swap = finite0 & ((obj0 > obj + _TIE * (ref + 1.0)) | ~xp.isfinite(obj))

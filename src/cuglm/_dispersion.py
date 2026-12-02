@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 
-from ._backend import solve, special
+from ._backend import special
 from ._families import nb_loglik, power_sums
 from ._result import Status
 
@@ -31,6 +31,7 @@ _U_LO = math.log(ALPHA_MIN)
 _U_HI = math.log(ALPHA_MAX)
 
 _X_SERIES = 1e-3  # x = alpha mu below this: series for g(x)
+_NULL_RCOND = 1e-7  # Cox-Reid: X^T W X directions below this relative eigenvalue are dropped (_cr_eigen)
 _Z_SERIES = 1e-2  # alpha y below this: series for D(y, alpha)
 
 
@@ -103,29 +104,56 @@ def score_and_hessian(Y, mu, alpha, X, X_outer, cr_factor, xp):
         B = (X_outer.T @ w).T.reshape(-1, p, p)
         M = (X_outer.T @ w2).T.reshape(-1, p, p)
         N = (X_outer.T @ (w2 * w)).T.reshape(-1, p, p)
-        # A singular B (one feature's) gives NaN for that feature, which callers mark STALLED.
-        BiM = solve(B, M, xp)
-        BiN = solve(B, N, xp)
+        # On the eigenbasis of B, without its numerically null directions (_cr_eigen).
+        lam, V, keep = _cr_eigen(B, xp)
+        inv_lam = xp.where(keep, 1.0 / xp.where(keep, lam, 1.0), 0.0)
+        Vt = xp.swapaxes(V, 1, 2)
+        Mv = Vt @ M @ V
+        BiM = inv_lam[:, :, None] * Mv  # B^+ M on the eigenbasis
         T = xp.trace(BiM, axis1=1, axis2=2)
         T2 = xp.einsum("gij,gji->g", BiM, BiM)
-        TN = xp.trace(BiN, axis1=1, axis2=2)
+        TN = (inv_lam * xp.diagonal(Vt @ N @ V, axis1=1, axis2=2)).sum(axis=1)
+        T = xp.where(xp.isfinite(lam[:, -1]), T, xp.nan)
         score = score + 0.5 * cr_factor * alpha * T
         hess = hess + 0.5 * cr_factor * (alpha * T + alpha * alpha * (T2 - 2.0 * TN))
     return score, hess
 
 
+def _cr_eigen(B, xp):
+    """Eigenvalues and eigenvectors of B = X^T W X per feature, and which directions count.
+
+    A coefficient that runs to -inf (a patient with no counts) leaves cells with weights ~0,
+    and B singular to rounding. There, B^-1 and log det B are rounding noise, and the
+    Cox-Reid term, hence alpha, came out different for the same feature in another batch
+    (or on the CPU and the GPU). The directions with eigenvalue below _NULL_RCOND times the
+    largest are dropped. In the limit of the diverging coefficient, the term is that of the
+    remaining directions, as if the cells and the coefficient were not in the model.
+    A dropped direction's exact contribution is about _NULL_RCOND relative to the term, and
+    a kept one carries rounding of about eps / _NULL_RCOND relative: 1e-7 keeps both small.
+    A non-finite B gives NaN eigenvalues, a NaN term, and the caller marks it STALLED.
+    """
+    p = B.shape[-1]
+    finite = xp.isfinite(B).all(axis=(1, 2))
+    lam, V = xp.linalg.eigh(xp.where(finite[:, None, None], B, xp.eye(p)[None]))
+    lam = xp.where(finite[:, None], lam, xp.nan)
+    keep = (lam > _NULL_RCOND * lam[:, -1:]) & (lam > 0)
+    return lam, V, keep
+
+
 def objective(Y, mu, alpha, X_outer, p, cr_factor, xp):
     """NB log-likelihood at fixed mu, minus cr_factor / 2 * log det(X^T W X); alpha may be 0.
 
-    A singular X^T W X gives -inf, so that point never wins a comparison (log det = -inf would
-    otherwise make the adjusted likelihood +inf).
+    log det sums the logs of the eigenvalues, those of numerically null directions (see
+    _cr_eigen) taken at the threshold, so that the objective stays continuous in alpha.
     """
     ll = nb_loglik(Y, mu, alpha, xp)
     if cr_factor:
         w = mu / (1.0 + alpha[None, :] * mu)
         B = (X_outer.T @ w).T.reshape(-1, p, p)
-        sign, logdet = xp.linalg.slogdet(B)
-        ll = xp.where(sign > 0, ll - 0.5 * cr_factor * logdet, -xp.inf)
+        lam, _, _ = _cr_eigen(B, xp)
+        floor = _NULL_RCOND * lam[:, -1:]
+        logdet = xp.log(xp.maximum(lam, floor)).sum(axis=1)
+        ll = xp.where(lam[:, -1] > 0, ll - 0.5 * cr_factor * logdet, -xp.inf)
     return ll
 
 
@@ -151,8 +179,9 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
     then compares the joint fit with the Poisson one.
 
     If the Cox-Reid adjusted likelihood keeps increasing up to ALPHA_MAX, or cannot be
-    evaluated because X^T W X is singular, alpha is estimated without the adjustment
-    (NO_COX_REID), glmGamPoi's last fallback. Without the adjustment, a search that still ends
+    evaluated (non-finite X^T W X), alpha is estimated without the adjustment (NO_COX_REID),
+    glmGamPoi's last fallback. A singular X^T W X is not a reason: the adjustment is taken on
+    its identified directions (_cr_eigen). Without the adjustment, a search that still ends
     at ALPHA_MAX reports ALPHA_MAX, and one with no finite score STALLED.
     """
     G = Y.shape[1]
@@ -218,7 +247,7 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
             todo[e[out]] = False
 
     at_max = todo & (u > _U_HI - 1e-3)
-    # With the adjustment, a search that ran to ALPHA_MAX or stalled (a singular X^T W X) is
+    # With the adjustment, a search that ran to ALPHA_MAX or stalled (no finite score) is
     # redone without it.
     redo = (at_max | (status == Status.STALLED)) if cr_factor else at_max
     if bool(redo.any()):
@@ -248,7 +277,7 @@ def _search(Y, mu, u, lo, hi, todo, status, X, X_outer, cr_factor, tol, max_iter
             break
         ua, loa, hia = u[idx], lo[idx], hi[idx]
         s, h = score_and_hessian(Y[:, idx], mu[:, idx], xp.exp(ua), X, X_outer, cr_factor, xp)
-        # No score (a singular Cox-Reid matrix): stop where it is, STALLED.
+        # No score (a non-finite Cox-Reid matrix): stop where it is, STALLED.
         bad = ~xp.isfinite(s)
         s = xp.where(bad, 0.0, s)
         up = s > 0
