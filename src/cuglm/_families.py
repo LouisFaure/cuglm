@@ -89,6 +89,13 @@ class NegativeBinomial:
     def init_eta(self, y):
         return self.xp.log(y + 0.5)
 
+    def flat_eta(self, y, offset):
+        """log of each feature's rate sum(y) / sum(exp(offset)): the start at which every
+        observation sits at the feature's mean (see _solvers.initial_coef)."""
+        xp = self.xp
+        exposure = xp.exp(xp.clip(offset, -700.0, 700.0)).sum(axis=0)
+        return xp.log(xp.maximum(y.sum(axis=0) / exposure, 1e-50))
+
     def mean(self, eta):
         return self.xp.exp(self.xp.clip(eta, _LOG_ETA_MIN, _LOG_ETA_MAX))
 
@@ -121,6 +128,9 @@ class Binomial:
     def take(self, idx):
         return self
 
+    def flat_eta(self, y, offset):
+        return None  # init_eta is already each feature's rate
+
     def link_fn(self, p):
         xp = self.xp
         return xp.log(p / (1.0 - p)) if self.link == "logit" else xp.log(-xp.log1p(-p))
@@ -147,8 +157,9 @@ class Binomial:
         only in cells beyond the clipping point that the fit gets wrong (y = 0 at p > 1 - eps,
         y = 1 at p < eps), where R counts -2 log(eps) = 72.1 and cuglm the exact value.
 
-        logit, t = exp(-|eta|): p = 1 / (1 + exp(-eta)), w = p (1 - p) = t / (1 + t)^2,
-        scores -p and 1 - p, -log P(y = 0) = max(eta, 0) + log1p(t), -log P(y = 1) the mirror.
+        logit, t = exp(-|eta|), r = 1 / (1 + t): p = 1 / (1 + exp(-eta)), w = p (1 - p) = t r^2,
+        scores -p and 1 - p (each written as r or t r, so neither cancels in its tail),
+        -log P(y = 0) = max(eta, 0) + log1p(t), -log P(y = 1) the mirror.
         cloglog, m = exp(eta): p = 1 - exp(-m), -log P(y = 0) = m, -log P(y = 1) = log(r) - eta
         with r = m / p, scores -m and exp(-m) r, w = m exp(-m) r. Every term is finite for
         every finite eta: r -> 1 as m -> 0 and the weight -> 0 as m -> inf.
@@ -161,7 +172,7 @@ class Binomial:
             l1 = xp.log1p(t)
             nlq = xp.maximum(eta, 0.0) + l1
             nlp = xp.maximum(-eta, 0.0) + l1
-            return p, t * r * r, -p, 1.0 - p, nlq, nlp
+            return p, t * r * r, -p, xp.where(eta >= 0, t * r, r), nlq, nlp
         e = xp.minimum(eta, _CLOGLOG_ETA_MAX)
         m = xp.exp(e)
         em = xp.expm1(-m)  # -P(y = 1)

@@ -43,8 +43,8 @@ def test_dispersion_matches_r(case, kwargs, rtol, device):
 
     ok = REGULAR
     assert coef_error_in_se(res.coef[ok], r["coef"][ok], res.se[ok]) < 1e-3
-    if "deviance" in r:
-        np.testing.assert_allclose(res.deviance, r["deviance"], rtol=1e-5, atol=1e-8)
+    if "deviance" in r:  # the deviance at alpha moves with alpha, so the same tolerance
+        np.testing.assert_allclose(res.deviance, r["deviance"], rtol=rtol, atol=1e-8)
     if "se" in r:  # MASS: standard errors and 2 log-likelihood at the joint MLE
         np.testing.assert_allclose(res.se[ok], r["se"][ok], rtol=1e-5)
         # Where theta runs off to ~1e16, MASS's twologlik loses all digits (lgamma

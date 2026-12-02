@@ -21,9 +21,13 @@ class Status:
     ALPHA_ZERO = 4  # dispersion_status only: no overdispersion detected, alpha set to 0
     ALL_ONE = 5  # binomial: every y is 1, the mirror of ALL_ZERO (coef and cov are NaN)
     # dispersion_status only: the Cox-Reid adjusted likelihood kept increasing up to alpha = 1e16,
-    # so alpha was estimated without the adjustment, as glmGamPoi falls back to.
+    # or could not be computed (singular X^T W X), so alpha was estimated without the
+    # adjustment, as glmGamPoi falls back to. alpha may be 0.
     NO_COX_REID = 6
     ALPHA_MAX = 7  # dispersion_status only: the likelihood still increases at alpha = 1e16
+
+
+_NO_MLE = (Status.ALL_ZERO, Status.ALL_ONE)
 
 
 @dataclass
@@ -50,7 +54,8 @@ class GLMResult:
     df_resid
         n_obs - n_coef.
     n_iter, status
-        (n_features,). See Status.
+        (n_features,). See Status. n_iter counts every Fisher-scoring iteration spent on the
+        feature: a restart from the default start, and each refit of an estimated dispersion.
     dispersion_status
         (n_features,) when alpha was estimated, else None. See Status; ALPHA_ZERO means the
         score at alpha = 1e-8 was negative, so alpha was set to 0.
@@ -97,6 +102,9 @@ class GLMResult:
         C = np.atleast_2d(np.asarray(contrast, dtype=np.float64))
         if C.ndim != 2 or C.shape[1] != self.n_coef:
             raise ValueError(f"contrast must have {self.n_coef} columns, got shape {C.shape}")
+        if C.shape[0] == 0 or np.linalg.matrix_rank(C) < C.shape[0]:
+            # Dependent rows test the same null with too many degrees of freedom.
+            raise ValueError("contrast rows must be non-empty and linearly independent")
         est = self.coef @ C.T  # (G, k)
         var = np.einsum("ki,gij,lj->gkl", C, self.cov, C)  # (G, k, k)
         gaussian = self.family == "gaussian"
@@ -124,6 +132,7 @@ class GLMResult:
         Poisson, NB and binomial: stat = deviance(reduced) - deviance(full), chi-squared with
         df = n_coef - n_coef(reduced). Gaussian: the F test of R's anova(test = "F").
         Nesting is not checked: X_reduced must span a subspace of the full design.
+        Features that are ALL_ZERO or ALL_ONE in either fit (no finite MLE) get NaN.
         """
         reduced = self._refit(X_reduced)
         df = self.n_coef - reduced.n_coef
@@ -136,4 +145,7 @@ class GLMResult:
         else:
             stat = diff
             pvalue = stats.chi2.sf(np.maximum(stat, 0.0), df)
+        degenerate = np.isin(self.status, _NO_MLE) | np.isin(reduced.status, _NO_MLE)
+        stat = np.where(degenerate, np.nan, stat)
+        pvalue = np.where(degenerate, np.nan, pvalue)
         return {"stat": stat, "df": df, "pvalue": pvalue, "reduced": reduced}

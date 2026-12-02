@@ -23,7 +23,7 @@ import numpy as np
 from ._backend import inv
 from ._families import Binomial
 from ._result import Status
-from ._solvers import accept_step, step_outcome
+from ._solvers import accept_step, cap_step, least_squares, step_outcome
 
 MAX_COEF = 12  # per-thread accumulators: p (p + 1) / 2 + p + 1 doubles
 _THREADS = 256
@@ -54,7 +54,7 @@ __device__ __forceinline__ void unit(double eta, bool one, double* w, double* s,
     const double p = eta >= 0.0 ? r : t * r;
     const double l1 = log1p(t);
     *w = t * r * r;  // p (1 - p) without cancellation
-    if (one) {{ *s = 1.0 - p; *d = 2.0 * ((eta < 0.0 ? -eta : 0.0) + l1); }}
+    if (one) {{ *s = eta >= 0.0 ? t * r : r; *d = 2.0 * ((eta < 0.0 ? -eta : 0.0) + l1); }}  // 1 - p
     else     {{ *s = -p;      *d = 2.0 * ((eta > 0.0 ? eta : 0.0) + l1); }}
 #endif
 }}
@@ -81,7 +81,8 @@ binomial_pass(const double* __restrict__ XT, const double* __restrict__ off,
     const int tile = tile_words * 32;
     double x[P];
     double w, s, d;
-    for (int base = 0; base < n; base += tile) {{
+    for (long long base_ = 0; base_ < n; base_ += tile) {{  // 64-bit: base_ + tile may pass 2^31
+        const int base = (int)base_;
         const int top = n - base < tile ? n : base + tile;
         for (int k = threadIdx.x; k < tile_words; k += blockDim.x) bits[k] = 0u;
         if (threadIdx.x == 0) n_marked = 0;
@@ -204,6 +205,7 @@ def fit_binomial_sparse(
 
     Xd = cp.asarray(X, dtype=cp.float64)
     XT = cp.ascontiguousarray(Xd.T)
+    x_max = cp.abs(Xd).max(axis=0)
     off = cp.asarray(offset, dtype=cp.float64).reshape(n)
     nnz = cp.diff(indptr)
     all_zero, all_one = nnz == 0, nnz == n
@@ -229,8 +231,8 @@ def fit_binomial_sparse(
     # peak's rate; with coef_init, the lower-deviance start per peak.
     rate = cp.clip(nnz / n, 0.5 / n, 1.0 - 0.5 / n)
     z = Binomial(link, cp).link_fn(rate)
-    rhs = z[:, None] * Xd.sum(axis=0)[None, :] - (off @ Xd)[None, :]
-    B = cp.linalg.solve(Xd.T @ Xd, rhs.T).T.copy()
+    u, _ = least_squares(Xd, cp.stack([cp.ones(n), off], axis=1), cp)  # fits of 1 and of the offset
+    B = (z[:, None] * u[0][None, :] - u[1][None, :]).copy()
     cols = cp.flatnonzero(~degenerate)
     dev = cp.zeros(G)
     score = cp.zeros((G, p))
@@ -257,24 +259,25 @@ def fit_binomial_sparse(
             if idx.size == 0:
                 break
             Ba, deva, score_a = B[idx], dev[idx], score[idx]
-            step = cp.linalg.solve(H[idx], score_a[:, :, None])[:, :, 0]
-            finite = cp.isfinite(step).all(axis=1)
-            step = cp.where(finite[:, None], step, 0.0)
+            newton = cp.linalg.solve(H[idx], score_a[:, :, None])[:, :, 0]
+            finite = cp.isfinite(newton).all(axis=1)
+            newton = cp.where(finite[:, None], newton, 0.0)
+            pred = (score_a * newton).sum(axis=1)
+            step, capped = cap_step(newton, Ba, x_max, cp)
             B_new = Ba + step
             dev_new, score_new, H_new = evaluate(B_new, idx)
 
             slack = 1e-12 * (cp.abs(deva) + 0.1)
             frac = cp.ones(idx.size)
             for _ in range(max_halving):
-                worse = ~accept_step(dev_new, deva, frac, slack, cp)
+                worse = ~accept_step(dev_new, deva, frac, capped, slack, cp)
                 if not bool(worse.any()):
                     break
                 j = cp.flatnonzero(worse)
                 frac[j] *= 0.5
                 B_new[j] = Ba[j] + frac[j, None] * step[j]
                 dev_new[j], score_new[j], H_new[j] = evaluate(B_new[j], idx[j])
-            pred = (score_a * step).sum(axis=1)
-            ok = accept_step(dev_new, deva, frac, slack, cp)
+            ok = accept_step(dev_new, deva, frac, capped, slack, cp)
             accept, conv, stalled = step_outcome(dev_new, deva, pred, frac, ok, finite, tol, cp)
 
             a = idx[accept]

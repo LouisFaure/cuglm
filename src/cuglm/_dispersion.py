@@ -37,7 +37,7 @@ _Z_SERIES = 1e-2  # alpha y below this: series for D(y, alpha)
 def moment_dispersion(Y, xim, xp):
     """glmGamPoi's starting value: (var(y) - xim * mean(y)) / mean(y)^2, clamped at 0.
 
-    xim = 1 / mean(exp(offset)) over all observations and features.
+    xim = 1 / mean(exp(offset)) over the observations, per feature (or one value for all).
     """
     m = Y.mean(axis=0)
     v = Y.var(axis=0, ddof=1)
@@ -146,6 +146,7 @@ def objective(Y, mu, alpha, X_outer, p, cr_factor, xp):
 # (four per decade) is refined by the search and then compared with alpha = 0, to catch an
 # interior maximum beyond a dip.
 _GRID = tuple(math.log(10.0) * k / 4 for k in range(-24, 33))
+_TIE = 1e-10  # relative margin by which alpha > 0 must beat alpha = 0
 
 
 def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp, global_check=False):
@@ -153,8 +154,9 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
 
     As glmGamPoi: alpha = 0 (ALPHA_ZERO) when the score at ALPHA_MIN is not positive, else a
     safeguarded Newton search on log(alpha) from the moment estimate. global_check ("mle")
-    replaces the score test by a comparison of the likelihood at alpha = 0 with its maximum on
-    a grid, since a negative score near 0 only shows a local maximum there.
+    replaces the score test by a search from the best interior local maximum of the likelihood
+    on a grid, since a negative score near 0 only shows a local maximum there; the caller
+    then compares the joint fit with the Poisson one.
 
     If the Cox-Reid adjusted likelihood keeps increasing up to ALPHA_MAX, or cannot be
     evaluated because X^T W X is singular, alpha is estimated without the adjustment
@@ -177,19 +179,24 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
     lo = xp.full(G, _U_LO)
     hi = xp.full(G, _U_HI)
 
-    rechecked = xp.zeros(G, dtype=bool)
     if global_check and bool(no_od.any()):
         j = xp.flatnonzero(no_od)
         Yj, muj = Y[:, j], mu[:, j]
         grid = xp.asarray(_GRID)
         obj = xp.stack([objective(Yj, muj, xp.full(j.size, math.exp(g)), X_outer, p, cr_factor, xp) for g in _GRID])
-        k = xp.argmax(obj, axis=0)
-        # Every feature is refined: a grid point can fall short of alpha = 0 while the maximum
-        # between its neighbours beats it. The comparison happens after the search.
-        fin = xp.isfinite(obj[k, xp.arange(j.size)])
-        jj, kk = j[fin], k[fin]
+        # The best local maximum of the grid away from its first point (1e-6, where the
+        # likelihood is that at alpha = 0) is refined, whether or not it beats alpha = 0 at
+        # these means: once the coefficients are refitted at that alpha, the joint likelihood
+        # may well beat the Poisson fit. The caller compares the two joint fits at the end
+        # (_fit._estimate). No such maximum: the likelihood falls from alpha = 0, alpha stays 0.
+        left = xp.concatenate([xp.full((1, j.size), xp.inf), obj[:-1]])
+        right = xp.concatenate([obj[1:], xp.full((1, j.size), -xp.inf)])
+        peak = (obj >= left) & (obj >= right) & xp.isfinite(obj)
+        peak[0] = False
+        k = xp.argmax(xp.where(peak, obj, -xp.inf), axis=0)
+        has = peak.any(axis=0)
+        jj, kk = j[has], k[has]
         no_od[jj] = False
-        rechecked[jj] = True
         u[jj] = grid[kk]
         lo[jj] = xp.where(kk > 0, grid[xp.maximum(kk - 1, 0)], _U_LO)
         hi[jj] = xp.where(kk < len(_GRID) - 1, grid[xp.minimum(kk + 1, len(_GRID) - 1)], _U_HI)
@@ -200,16 +207,6 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
     todo = ~(all_zero | no_od | bad)
     n_iter = _search(Y, mu, u, lo, hi, todo, status, X, X_outer, cr_factor, tol, max_iter, xp)
     alpha = xp.where(todo, xp.exp(u), 0.0)
-
-    # A grid-started search must still beat alpha = 0.
-    if bool(rechecked.any()):
-        j = xp.flatnonzero(rechecked)
-        obj = objective(Y[:, j], mu[:, j], alpha[j], X_outer, p, cr_factor, xp)
-        obj0 = objective(Y[:, j], mu[:, j], xp.zeros(j.size), X_outer, p, cr_factor, xp)
-        lose = j[~(obj > obj0)]
-        alpha[lose] = 0.0
-        status[lose] = Status.ALPHA_ZERO
-        todo[lose] = False
 
     at_max = todo & (u > _U_HI - 1e-3)
     # With the adjustment, a search that ran to ALPHA_MAX or stalled (a singular X^T W X) is
@@ -224,7 +221,9 @@ def estimate_dispersion_block(Y, mu, X, X_outer, *, cr_factor, tol, max_iter, xp
             )  # fmt: skip
             alpha[j] = a2
             n_iter[j] += it2
-            status[j] = xp.where(st2 == Status.CONVERGED, Status.NO_COX_REID, st2)
+            # Converged or at alpha = 0, the estimate is the unadjusted one: say so.
+            fell_back = (st2 == Status.CONVERGED) | (st2 == Status.ALPHA_ZERO)
+            status[j] = xp.where(fell_back, Status.NO_COX_REID, st2)
         else:
             status[j] = Status.ALPHA_MAX
     return alpha, n_iter, status

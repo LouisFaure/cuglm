@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 
 import numpy as np
+from scipy.special import logsumexp
 
 from ._backend import (
     FeatureMatrix,
@@ -16,7 +17,7 @@ from ._backend import (
     is_sparse,
     to_numpy,
 )
-from ._dispersion import estimate_dispersion_block, moment_dispersion
+from ._dispersion import _TIE, estimate_dispersion_block, moment_dispersion, objective
 from ._families import FAMILIES, LINKS, Binomial, NegativeBinomial
 from ._result import GLMResult, Status
 from ._solvers import fit_gaussian_block, fit_irls_block
@@ -117,7 +118,7 @@ def fit(
     if n_coef == 0:
         raise ValueError("X needs at least one column")
     if np.linalg.matrix_rank(X_host) < n_coef:
-        raise ValueError("X is not of full column rank")
+        raise ValueError("X is not of full column rank, or too ill-conditioned to tell")
     if n_obs <= n_coef:
         raise ValueError(f"need more observations ({n_obs}) than coefficients ({n_coef})")
 
@@ -134,7 +135,9 @@ def fit(
     cr_factor = (GLMGAMPOI_CR_FACTOR if method == "glmgampoi" else 1.0) if cox_reid else 0.0
     if method is not None:
         alpha_host = np.empty(n_features)
-        xim = 1.0 / np.exp(offset_host).mean()
+        # Per feature: 1 / mean(exp(offset)), through log-sum-exp so that no exp overflows.
+        log_mean = logsumexp(offset_host, axis=0) - np.log(n_obs)
+        xim = np.exp(-np.clip(log_mean, -700.0, 700.0))
     # Whether an all-zero (all-one) feature has its MLE at infinity; else it is fitted.
     diverge = family != "gaussian" and can_diverge(X_host)
 
@@ -191,7 +194,8 @@ def fit(
                 fam = NegativeBinomial(asarray(alpha_host[start:stop], xp), xp)
                 res = fit_irls_block(Yb, Xd, X_outer, off_b, fam, xp=xp, B_init=B_init, **fit_opts)
             else:
-                alpha_b, res, dstat = _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, xp)
+                xim_b = asarray(xim if xim.size == 1 else xim[start:stop], xp)
+                alpha_b, res, dstat = _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim_b, B_init, xp)
                 alpha_host[start:stop] = to_numpy(alpha_b)
                 disp_status[start:stop] = to_numpy(dstat)
             res.pop("mu")
@@ -243,7 +247,10 @@ def _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, 
 
     "glmgampoi": fit at the moment estimate, estimate alpha at those means, refit.
     "mle": keep alternating for the features whose log(alpha) still moves by more than
-    _JOINT_TOL; those still moving after _JOINT_MAX_ITER rounds get status MAX_ITER.
+    _JOINT_TOL; those still moving after _JOINT_MAX_ITER rounds get status MAX_ITER. The
+    alternation can end at a local maximum; where the Poisson fit (alpha = 0) has the higher
+    (adjusted) likelihood, it is returned instead, with status ALPHA_ZERO.
+    n_iter is the total number of Fisher-scoring iterations over all the fits.
     """
 
     def solve(cols, alpha, B_init):
@@ -259,15 +266,19 @@ def _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, 
         )  # fmt: skip
 
     res = solve(None, moment_dispersion(Yb, xim, xp), B_init)
+    total = res["n_iter"].copy()
     alpha, _, dstat = estimate(None, res["mu"])
     res = solve(None, alpha, res["coef"])
+    total += res["n_iter"]
     if method == "glmgampoi":
+        res["n_iter"] = total
         return alpha, res, dstat
 
     active = xp.arange(Yb.shape[1])
     for _ in range(_JOINT_MAX_ITER - 1):
         a_new, _, d_new = estimate(active, res["mu"][:, active])
         r = solve(active, a_new, res["coef"][active])
+        total[active] += r["n_iter"]
         moved = xp.abs(xp.log(xp.maximum(a_new, 1e-300)) - xp.log(xp.maximum(alpha[active], 1e-300)))
         alpha[active] = a_new
         dstat[active] = d_new
@@ -281,6 +292,24 @@ def _estimate(Yb, off_b, Xd, X_outer, fit_opts, method, cr_factor, xim, B_init, 
             break
     else:
         dstat[active] = Status.MAX_ITER
+
+    cand = xp.flatnonzero(alpha > 0)
+    if cand.size:
+        pois = solve(cand, xp.zeros(cand.size), res["coef"][cand])
+        total[cand] += pois["n_iter"]
+        p = Xd.shape[1]
+        obj = objective(Yb[:, cand], res["mu"][:, cand], alpha[cand], X_outer, p, cr_factor, xp)
+        obj0 = objective(Yb[:, cand], pois["mu"], xp.zeros(cand.size), X_outer, p, cr_factor, xp)
+        swap = obj0 > obj + _TIE * (xp.abs(obj) + 1.0)
+        k = cand[swap]
+        for key, value in pois.items():
+            if key == "mu":
+                res["mu"][:, k] = value[:, swap]
+            elif key != "n_iter":
+                res[key][k] = value[swap]
+        alpha[k] = 0.0
+        dstat[k] = Status.ALPHA_ZERO
+    res["n_iter"] = total
     return alpha, res, dstat
 
 

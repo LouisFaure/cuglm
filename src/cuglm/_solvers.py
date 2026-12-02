@@ -30,12 +30,19 @@ def _offset_cols(offset, idx):
     return offset if offset.shape[1] == 1 else offset[:, idx]
 
 
+def least_squares(X, Z, xp):
+    """(B, R) with B (G, p) the least-squares fit of every column of Z on X, through the QR
+    factorisation X = QR: forming X^T X would square the condition number of X."""
+    Q, R = xp.linalg.qr(X)
+    return xp.linalg.solve(R, Q.T @ Z).T, R
+
+
 def fit_gaussian_block(Y, X, offset, xp):
     n, p = X.shape
     Z = Y - offset
-    XtX = X.T @ X
-    XtX_inv = xp.linalg.inv(XtX)
-    B = xp.linalg.solve(XtX, X.T @ Z).T  # (G, p)
+    B, R = least_squares(X, Z, xp)  # (G, p)
+    R_inv = xp.linalg.inv(R)
+    XtX_inv = R_inv @ R_inv.T
     resid = Z - X @ B.T
     rss = (resid * resid).sum(axis=0)
     scale = rss / (n - p)
@@ -57,46 +64,81 @@ def initial_coef(Y, X, offset, family, xp, B_init=None):
     """Starting coefficients and their (eta, mu, deviance).
 
     The default start is least squares on the link of a smoothed response, one solve for all
-    features. With B_init, each feature keeps whichever start has the lower deviance: a warm
-    start far in a link's saturated tail (as when lrt() projects a separated full fit) can be
-    worse than the default, and Newton steps from there can stall on the flat part.
-    Rows of B_init with any NaN use the default start. Also returns which features took B_init.
+    features. A family may offer a second, flat start (the NB family: every observation at
+    the feature's mean rate); each feature keeps whichever has the lower deviance. For a
+    sparse count vector with a few large values, least squares on log(y + 0.5) starts far
+    below its mean, and the first Fisher step overshoots by as much.
+    With B_init, the same choice is made against it: a warm start far in a link's saturated
+    tail (as when lrt() projects a separated full fit) can be worse than the default, and
+    Newton steps from there can stall on the flat part. Rows of B_init with any NaN use the
+    default start. Also returns which features took B_init.
     """
-    B = xp.linalg.solve(X.T @ X, X.T @ (family.init_eta(Y) - offset)).T  # (G, p)
+    B, _ = least_squares(X, family.init_eta(Y) - offset, xp)  # (G, p)
     eta = X @ B.T + offset
     mu = family.mean(eta)
     dev = family.deviance(Y, eta, mu)
-    better = xp.zeros(Y.shape[1], dtype=bool)
-    if B_init is not None:
-        rows = xp.isfinite(B_init).all(axis=1)
-        B2 = xp.where(rows[:, None], B_init, B)
+
+    def keep_lower(B, mu, dev, B2, rows):
         eta2 = X @ B2.T + offset
         mu2 = family.mean(eta2)
         dev2 = family.deviance(Y, eta2, mu2)
         better = rows & (dev2 < dev)
-        B = xp.where(better[:, None], B2, B)
-        mu = xp.where(better[None, :], mu2, mu)
-        dev = xp.where(better, dev2, dev)
+        return (
+            xp.where(better[:, None], B2, B), xp.where(better[None, :], mu2, mu), xp.where(better, dev2, dev), better,
+        )  # fmt: skip
+
+    flat = family.flat_eta(Y, offset)
+    if flat is not None:
+        u, _ = least_squares(X, xp.ones((X.shape[0], 1)), xp)  # coefficients of a constant
+        B, mu, dev, _ = keep_lower(B, mu, dev, flat[:, None] * u, xp.ones(Y.shape[1], dtype=bool))
+    better = xp.zeros(Y.shape[1], dtype=bool)
+    if B_init is not None:
+        rows = xp.isfinite(B_init).all(axis=1)
+        B, mu, dev, better = keep_lower(B, mu, dev, xp.where(rows[:, None], B_init, B), rows)
     return B, mu, dev, better
 
 
 def converged(dev_new, dev_old, pred, tol, xp):
-    """R's rule |dev - dev_old| / (|dev| + 0.1) < tol, and the step's predicted decrease
+    """R's rule |dev - dev_old| / (|dev| + 0.1) < tol, and the Newton step's predicted decrease
     pred = score . step = s^T H^-1 s small as well. Near an optimum the quadratic model holds
     and the two agree; where the deviance stops moving while the score does not (a step cut
-    down by halving), only the first holds and the fit carries on."""
+    down by halving or by the cap), only the first holds and the fit carries on.
+    pred must be finite and non-negative: an information matrix made indefinite by rounding
+    gives pred < 0, which says nothing about being near an optimum."""
     scale = xp.abs(dev_new) + 0.1
-    return (xp.abs(dev_new - dev_old) / scale < tol) & (pred / scale < _PRED_FACTOR * tol)
+    return (xp.abs(dev_new - dev_old) / scale < tol) & valid_pred(pred, xp) & (pred / scale < _PRED_FACTOR * tol)
+
+
+def valid_pred(pred, xp):
+    return xp.isfinite(pred) & (pred >= 0)
 
 
 _PRED_FACTOR = 10.0
 _MICRO_STEP = 2.0**-10  # a step halved below this fraction that gains less than tol: STALLED
+# Limit on the change of the linear predictor in one step, at least MAX_ETA_STEP and at least
+# the current size of X beta. An undamped Fisher step can overshoot by hundreds where the
+# deviance grows only linearly in eta (NB at large alpha, a cloglog y = 0 with a large offset),
+# and from there every later step moves back by about 1. Scaling with the current size keeps
+# the geometric growth of the coefficients under separation, where each Newton step about
+# doubles them.
+MAX_ETA_STEP = 10.0
 
 
-def accept_step(dev_new, dev_old, frac, slack, xp):
-    """A full Newton step may raise the deviance by rounding (slack); a halved step must lower
-    it, or repeated halvings would accept steps of no length and call that convergence."""
-    return xp.where(frac == 1.0, dev_new - dev_old <= slack, dev_new < dev_old)
+def cap_step(step, B, x_max, xp):
+    """The step scaled so that sum_k |step_k| max_i |x_ik|, a bound on max_i |x_i . step|, is at
+    most max(MAX_ETA_STEP, the same bound for B). Returns (step, whether it was scaled)."""
+    reach = xp.abs(step) @ x_max
+    limit = xp.maximum(MAX_ETA_STEP, xp.abs(B) @ x_max)
+    factor = xp.minimum(1.0, limit / xp.where(reach > 0, reach, 1.0))
+    return step * factor[:, None], factor < 1.0
+
+
+def accept_step(dev_new, dev_old, frac, capped, slack, xp):
+    """A full Newton step may raise the deviance by rounding (slack); a halved or capped step
+    must lower it, or repeated halvings would accept steps of no length and call that
+    convergence."""
+    full = (frac == 1.0) & ~capped
+    return xp.where(full, dev_new - dev_old <= slack, dev_new < dev_old)
 
 
 def step_outcome(dev_new, dev_old, pred, frac, ok, finite, tol, xp):
@@ -109,7 +151,7 @@ def step_outcome(dev_new, dev_old, pred, frac, ok, finite, tol, xp):
     """
     scale = xp.abs(dev_old) + 0.1
     accept = ok & finite
-    at_opt = finite & ~ok & (pred / scale < tol)
+    at_opt = finite & ~ok & valid_pred(pred, xp) & (pred / scale < tol)
     conv = (accept & converged(dev_new, dev_old, pred, tol, xp)) | at_opt
     micro = accept & ~conv & (frac < _MICRO_STEP) & ((dev_old - dev_new) / scale < tol)
     stalled = (~accept & ~at_opt) | micro
@@ -133,6 +175,7 @@ def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving,
     degenerate = all_zero | all_one
 
     B, mu, dev, warm = initial_coef(Y, X, offset, family, xp, B_init)
+    x_max = xp.abs(X).max(axis=0)
     n_iter = xp.zeros(G, dtype=xp.int32)
     status = xp.full(G, MAX_ITER, dtype=xp.int8)
     done = degenerate.copy()
@@ -148,9 +191,11 @@ def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving,
         w, resid = fam.weights_and_resid(Ya, X @ Ba.T + offa, mua)
         H = _batched_xtwx(X_outer, w, p)
         score = (X.T @ resid).T
-        step = solve(H, score[:, :, None], xp)[:, :, 0]
-        finite = xp.isfinite(step).all(axis=1)
-        step = xp.where(finite[:, None], step, 0.0)
+        newton = solve(H, score[:, :, None], xp)[:, :, 0]
+        finite = xp.isfinite(newton).all(axis=1)
+        newton = xp.where(finite[:, None], newton, 0.0)
+        pred = (score * newton).sum(axis=1)
+        step, capped = cap_step(newton, Ba, x_max, xp)
 
         B_new = Ba + step
         eta_new = X @ B_new.T + offa
@@ -161,7 +206,7 @@ def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving,
         slack = 1e-12 * (xp.abs(deva) + 0.1)
         frac = xp.ones(idx.size)
         for _ in range(max_halving):
-            worse = ~accept_step(dev_new, deva, frac, slack, xp)
+            worse = ~accept_step(dev_new, deva, frac, capped, slack, xp)
             if not bool(worse.any()):
                 break
             j = xp.flatnonzero(worse)
@@ -172,8 +217,7 @@ def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving,
             B_new[j] = B_j
             mu_new[:, j] = mu_j
             dev_new[j] = family.take(idx[j]).deviance(Ya[:, j], eta_j, mu_j)
-        pred = (score * step).sum(axis=1)
-        ok = accept_step(dev_new, deva, frac, slack, xp)
+        ok = accept_step(dev_new, deva, frac, capped, slack, xp)
         # A failed solve (singular information) cannot make progress: stalled, not converged.
         accept, conv, stalled = step_outcome(dev_new, deva, pred, frac, ok, finite, tol, xp)
 

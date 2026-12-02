@@ -39,12 +39,14 @@ sparse matrix. `X` is observations × coefficients.
 
 - `"glmgampoi"`: glmGamPoi's per-gene estimate (`glm_gp(overdispersion_shrinkage = FALSE)`),
   Cox-Reid adjusted by default.
-- `"mle"`: the joint maximum likelihood of α and the coefficients, as `MASS::glm.nb`.
+- `"mle"`: the joint maximum likelihood of α and the coefficients, as `MASS::glm.nb`. Where the
+  alternation between the two ends at a local maximum below the Poisson fit, cuglm returns the
+  Poisson fit (α = 0), which MASS does not.
 
 `res.dispersion_status` says how each α was found (`cuglm.Status`): `CONVERGED`, `ALPHA_ZERO`
 (no overdispersion, α = 0), `NO_COX_REID` (the adjusted likelihood grows without bound, or
-cannot be computed because XᵀWX is singular, so α is estimated without the adjustment, as
-glmGamPoi does), `ALPHA_MAX`, `STALLED` or `MAX_ITER`.
+cannot be computed because XᵀWX is singular, so α, possibly 0, is estimated without the
+adjustment, as glmGamPoi does), `ALPHA_MAX`, `STALLED` or `MAX_ITER`.
 
 ### Binarized peaks
 

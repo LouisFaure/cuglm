@@ -145,6 +145,36 @@ def test_logit_misclassified_saturated_cell(device):
     assert res.converged.all()
 
 
+def test_logit_success_score_in_the_far_tail(device):
+    """y = (0, 1) at offsets (-40, 40): the MLE is 0 by symmetry, where the fit starts. The
+    success's score 1 - p = 4e-18 used to round to 0, and the fit moved to -0.5."""
+    y = np.array([[0.0, 1.0]]).T
+    res = _binomial(y, np.ones((2, 1)), device, offset=np.array([-40.0, 40.0]))
+    np.testing.assert_allclose(res.coef, 0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("off", [8.4, 9.0])
+def test_cloglog_failure_with_a_very_large_offset(device, off):
+    """A y = 0 cell with offset 9 (m = 8100 at the start): the undamped first step went to
+    -57.5, where the other cells carry no weight, and the fit stalled there. The MLE solves
+    50 q / (1 - q) = 49 + e^9, q = exp(-e^b)."""
+    y = np.array([[1.0] * 50 + [0.0] * 50]).T
+    res = _binomial(y, np.ones((100, 1)), device, link="cloglog", offset=np.array([0.0] * 99 + [off]), tol=1e-12)
+    m = np.log1p(50 / (49 + np.exp(off)))
+    np.testing.assert_allclose(res.coef[0, 0], np.log(m), rtol=1e-5)
+    assert res.converged.all()
+
+
+def test_indefinite_information_is_not_converged():
+    """Offsets of +-50 make the information indefinite to rounding: the Newton step's predicted
+    decrease is -1e16, which used to pass "below tol" and report CONVERGED, with negative
+    variances (the LRT then gave p = 1 where a warm start gives 2.5e-22)."""
+    y = np.array([[0, 1, 0, 0, 0, 1.0]]).T
+    X = np.column_stack([np.ones(6), [3, 3, 0, 0, 0, 0]])
+    res = cuglm.fit(y, X, family="binomial", offset=np.array([0, 0, 50, 50, -50, -50.0]), device="cpu")
+    assert res.status[0] != Status.CONVERGED
+
+
 @pytest.mark.parametrize("link", ["logit", "cloglog"])
 def test_separation_never_reports_converged_with_nan_se(link):
     Y, X = _separated(G=120, seed=1)
@@ -190,6 +220,33 @@ def test_singular_systems_do_not_abort_the_batch():
     assert np.isnan(x[1]).all()
 
 
+# --- NB coefficients ----------------------------------------------------------------------
+
+
+def test_nb_does_not_overshoot_at_large_alpha(device):
+    """Least squares on log(y + 0.5) starts this sparse gene near 0, and the first Fisher step
+    went to ~+100, from where every step moved back by ~1: MAX_ITER at 10.37. The MLE of an
+    intercept-only NB model is log(mean) = log(115)."""
+    y = np.array([[0.0] * 18 + [300.0, 2000.0]]).T
+    res = cuglm.fit(y, np.ones((20, 1)), family="nb", dispersion=100.0, device=device)
+    np.testing.assert_allclose(res.coef[0, 0], np.log(115), rtol=1e-8)
+    assert res.converged.all() and res.n_iter[0] < 10
+
+
+@pytest.mark.parametrize("dispersion, alpha", [("glmgampoi", 11.296122), ("mle", 10.047885), (0.5, 0.5), (1e3, 1e3)])
+def test_nb_outlier_gene_matches_r(device, dispersion, alpha):
+    """One count of 10000 in group 0. The fit used to land on the mu = 1e50 plateau and end at
+    MAX_ITER with coefficients of +-280 (and alpha 12 times too large). The MLE is the group
+    log-means, [log(1000.4), log(0.5 / 1000.4)], for every alpha; alpha from glmGamPoi 1.22.0
+    (glm_gp, no shrinkage) and MASS::glm.nb."""
+    y = np.array([[10000.0] + [1.0] * 9 + [0.0] * 10]).T
+    X = np.column_stack([np.ones(20), np.arange(20) % 2])
+    res = cuglm.fit(y, X, family="nb", dispersion=dispersion, device=device)
+    np.testing.assert_allclose(res.coef[0], [np.log(1000.4), np.log(0.5 / 1000.4)], rtol=1e-6)
+    np.testing.assert_allclose(res.dispersion, alpha, rtol=1e-5)
+    assert res.converged.all()
+
+
 # --- Dispersion boundaries -----------------------------------------------------------------
 
 
@@ -218,6 +275,8 @@ def test_glmgampoi_falls_back_without_cox_reid_when_unbounded(device):
     [
         ([20, 3] + [0] * 9, 50.0, 3.704612, -10.82801),  # MASS::glm.nb
         ([500, 5, 0], 1150.0, 1.438318, -12.07169),  # MASS::glm.nb
+        ([500, 5, 0], 948.0, 1.274063, -11.97060),  # MASS::glm.nb; the grid's first point won
+        ([50, 5, 0], 50.0, 0.7219513, -9.307353),  # MASS::glm.nb; started from Poisson at 1e-3
     ],
 )
 def test_mle_is_invariant_to_scaling_the_size_factors(device, scale, counts, sf0, alpha, loglik):
@@ -228,6 +287,40 @@ def test_mle_is_invariant_to_scaling_the_size_factors(device, scale, counts, sf0
     res = cuglm.fit(Y, np.ones((len(counts), 1)), family="nb", dispersion="mle", size_factors=sf, device=device)
     np.testing.assert_allclose(res.dispersion, alpha, rtol=1e-6)
     np.testing.assert_allclose(res.loglik, loglik, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "counts, sf",
+    [([993, 0, 0, 1, 4, 0], [716.5468183465131, 1, 1, 1, 1, 1]), ([50, 5, 0], [12, 1, 1])],
+)
+def test_mle_never_returns_less_than_the_poisson_fit(device, counts, sf):
+    """The alternation can end at a local maximum (MASS::glm.nb returns alpha = 0.4985 for the
+    first) whose likelihood is below the Poisson fit's; the Poisson fit is the MLE then."""
+    Y, sf, X = np.array([counts], dtype=float).T, np.array(sf, dtype=float), np.ones((len(counts), 1))
+    res = cuglm.fit(Y, X, family="nb", dispersion="mle", size_factors=sf, device=device)
+    pois = cuglm.fit(Y, X, family="poisson", size_factors=sf, device=device)
+    assert res.dispersion[0] == 0 and res.dispersion_status[0] == Status.ALPHA_ZERO
+    np.testing.assert_allclose(res.loglik, pois.loglik, rtol=1e-10)
+
+
+def test_starting_dispersion_does_not_leak_across_features(device):
+    """glmGamPoi's starting alpha uses 1 / mean(exp(offset)); it was averaged over every
+    feature, so one gene's estimate moved with another gene's offset."""
+    rng = np.random.default_rng(42)
+    X = np.column_stack([np.ones(40), np.repeat([0, 1], 20), rng.normal(size=40)])
+    Y = rng.negative_binomial(2, 2 / 12, size=(40, 2)).astype(float)
+    alone = cuglm.fit(Y[:, :1], X, family="nb", dispersion="glmgampoi", device=device)
+    offset = np.column_stack([np.zeros(40), np.full(40, 10.0)])
+    pair = cuglm.fit(Y, X, family="nb", dispersion="glmgampoi", offset=offset, device=device)
+    np.testing.assert_allclose(pair.dispersion[0], alone.dispersion[0], rtol=1e-12)
+
+
+def test_cox_reid_fallback_to_zero_keeps_its_status():
+    """The adjusted likelihood grows without bound; the unadjusted estimate is 0. The status
+    must still say the adjustment was dropped."""
+    X = np.column_stack([np.ones(5), [0, 1, 0, -1, 0], [0, 0, 1, 0, -1]])
+    res = cuglm.fit(np.array([[1, 0, 0, 0, 0.0]]).T, X, family="nb", dispersion="glmgampoi", device="cpu")
+    assert res.dispersion[0] == 0 and res.dispersion_status[0] == Status.NO_COX_REID
 
 
 def test_singular_cox_reid_does_not_abort_the_batch(device):
@@ -293,6 +386,33 @@ def test_lrt_and_wald_validate_before_fitting():
         res.lrt(np.ones(10))
     with pytest.raises(ValueError, match="contrast"):
         res.wald(np.ones((1, 1, 2)))
+
+
+def test_ill_conditioned_design_is_fitted_through_qr(device):
+    """cond(X) = 1e10 passes the rank check; X^T X (cond 1e20) used to raise LinAlgError."""
+    X = np.column_stack([np.ones(6), 1 + 1e-10 * np.arange(6)])
+    y = np.array([[0, 1, 0, 1, 1, 0.0]]).T
+    res = cuglm.fit(y, X, family="gaussian", device=device)
+    np.testing.assert_allclose(X @ res.coef[0], X @ np.linalg.lstsq(X, y[:, 0], rcond=None)[0], atol=1e-6)
+    for family in ("poisson", "binomial"):
+        cuglm.fit(y, X, family=family, device=device)  # no exception
+
+
+def test_wald_rejects_dependent_contrasts():
+    """[0, 1] and [0, 3] test one null; two degrees of freedom gave p = 0.11 against 0.036."""
+    X = np.column_stack([np.ones(8), np.arange(8.0)])
+    res = cuglm.fit(np.array([[1, 2, 1, 3, 4, 5, 2, 6.0]]).T, X, family="poisson", device="cpu")
+    with pytest.raises(ValueError, match="independent"):
+        res.wald([[0, 1], [0, 3]])
+    with pytest.raises(ValueError, match="independent"):
+        res.wald(np.zeros((0, 2)))
+
+
+def test_lrt_is_nan_without_a_finite_mle():
+    X = np.column_stack([np.ones(10), np.arange(10) % 2])
+    Y = np.column_stack([np.zeros(10), np.arange(10.0)])
+    lrt = cuglm.fit(Y, X, family="poisson", device="cpu").lrt(X[:, :1])
+    assert np.isnan(lrt["pvalue"][0]) and np.isfinite(lrt["pvalue"][1])
 
 
 def test_multi_row_wald_with_a_singular_feature():
