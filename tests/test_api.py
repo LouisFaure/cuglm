@@ -63,15 +63,25 @@ def test_gpu_matches_cpu():
 def test_lrt_reduced_fit_keeps_offsets_and_alpha():
     lrt = REF.lrt(COUNTS["X_reduced"])
     direct = cuglm.fit(Y, COUNTS["X_reduced"], family="nb", dispersion=ALPHA, size_factors=SF, device="cpu")
-    np.testing.assert_allclose(lrt["reduced"].deviance, direct.deviance, rtol=1e-12)
+    # The reduced fit starts from the full one, so it stops at a different point within tol.
+    np.testing.assert_allclose(lrt["reduced"].deviance, direct.deviance, rtol=1e-9)
     assert lrt["df"] == 1
+
+
+def test_coef_init_changes_iterations_not_the_fit():
+    warm = _nb(coef_init=REF.coef)
+    np.testing.assert_allclose(warm.deviance, REF.deviance, rtol=1e-8)  # gene 1 is separated
+    assert (warm.n_iter[REF.converged] <= 2).all()
+    with pytest.raises(ValueError, match="coef_init"):
+        _nb(coef_init=REF.coef[:, :2])
 
 
 @pytest.mark.parametrize(
     "kwargs, error",
     [
-        ({"family": "nb"}, NotImplementedError),
-        ({"family": "nb", "dispersion": "estimate"}, NotImplementedError),
+        ({"family": "nb"}, ValueError),
+        ({"family": "nb", "dispersion": "estimate"}, ValueError),
+        ({"family": "nb", "dispersion": 0.1, "cox_reid": True}, ValueError),
         ({"family": "nb", "dispersion": -0.1}, ValueError),
         ({"family": "poisson", "dispersion": 0.1}, ValueError),
         ({"family": "gaussian", "dispersion": 0.1}, ValueError),

@@ -154,7 +154,7 @@ save_case("nb_fixed_deseq2", list(
 ))
 
 # ----------------------------------------------------------------------------------------
-# Targets for dispersion estimation (not tested yet).
+# Targets for dispersion estimation.
 # ----------------------------------------------------------------------------------------
 nbfits <- per_gene(G, function(g) glm.nb(Y[, g] ~ X - 1 + offset(log_sf), control = glm.control(maxit = 200)))
 save_case("nb_mle_mass", list(
@@ -181,6 +181,49 @@ save_case("nb_shrunk_glmgampoi", list(
   coef = gp$Beta, deviance = gp$deviances,
   test_pvalue = de$pval, test_f = de$f_statistic
 ))
+
+# ----------------------------------------------------------------------------------------
+# Binary response (binarized peak counts). Drawn after everything above so the earlier
+# cases keep their random numbers. Peaks follow the cloglog model: y = [count > 0] with
+# count ~ Poisson(sf * exp(X beta)), so log(sf) is an exact offset for cloglog.
+# ----------------------------------------------------------------------------------------
+nb_obs <- 300
+P <- 80
+bgroup <- rep(c(0, 1), length.out = nb_obs)
+bx <- rnorm(nb_obs)
+bbatch <- rep(c(0, 0, 1), length.out = nb_obs)
+Xb <- cbind(intercept = 1, group = bgroup, x = bx, batch = bbatch)
+Xb_reduced <- Xb[, c("intercept", "x", "batch")]
+bsf <- exp(rnorm(nb_obs, sd = 0.4))
+bsf <- bsf / exp(mean(log(bsf)))
+log_bsf <- log(bsf)
+bbeta <- cbind(log(-log1p(-exp(runif(P, log(0.01), log(0.6))))),  # P(open) from 1% to 60%
+               rnorm(P, sd = 0.7), rnorm(P, sd = 0.3), rnorm(P, sd = 0.3))
+Yb <- matrix(as.numeric(rpois(nb_obs * P, bsf * exp(Xb %*% t(bbeta))) > 0), nb_obs, P)
+# Edge peaks, recorded in `edge`: 0 = all zero, 1 = all one, 2 = zero in the whole group-1
+# arm (quasi-separation), 3 = a single one.
+Yb[, 1] <- 0
+Yb[, 2] <- 1
+Yb[bgroup == 1, 3] <- 0
+Yb[, 4] <- 0
+Yb[7, 4] <- 1
+save_case("binary", list(Y = Yb, X = Xb, X_reduced = Xb_reduced, sf = bsf, edge = 0:3))
+
+ctrl <- glm.control(epsilon = 1e-12, maxit = 100)
+for (link in c("logit", "cloglog")) {
+  off <- if (link == "cloglog") log_bsf else rep(0, nb_obs)
+  fam <- binomial(link)
+  fits <- per_gene(P, function(g) suppressWarnings(glm(Yb[, g] ~ Xb - 1 + offset(off), family = fam, control = ctrl)))
+  red <- per_gene(P, function(g) suppressWarnings(glm(Yb[, g] ~ Xb_reduced - 1 + offset(off), family = fam, control = ctrl)))
+  save_case(paste0("binomial_", link), list(
+    coef = pick(fits, coef, p),
+    se = pick(fits, function(f) summary(f)$coefficients[, 2], p),
+    deviance = pick(fits, deviance),
+    loglik = pick(fits, function(f) as.numeric(logLik(f))),
+    deviance_reduced = pick(red, deviance),
+    converged = pick(fits, function(f) f$converged)
+  ))
+}
 
 writeLines(c(
   R.version.string,

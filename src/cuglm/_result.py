@@ -16,6 +16,8 @@ class Status:
     MAX_ITER = 1  # hit max_iter before the deviance criterion was met
     ALL_ZERO = 2  # every count is zero: the intercept's MLE is -inf, so coef and cov are NaN
     STALLED = 3  # step halving could not lower the deviance; the last accepted fit is kept
+    ALPHA_ZERO = 4  # dispersion_status only: no overdispersion detected, alpha set to 0
+    ALL_ONE = 5  # binomial: every y is 1, the mirror of ALL_ZERO (coef and cov are NaN)
 
 
 @dataclass
@@ -25,7 +27,9 @@ class GLMResult:
     Attributes
     ----------
     family
-        "gaussian", "poisson" or "nb".
+        "gaussian", "poisson", "nb" or "binomial".
+    link
+        "binomial" only: "logit" or "cloglog"; None otherwise.
     coef
         (n_features, n_coef). Natural-log scale for "poisson" and "nb".
     cov
@@ -36,11 +40,14 @@ class GLMResult:
         (n_features,). Residual variance for "gaussian", 1 otherwise.
     dispersion
         (n_features,) NB overdispersion alpha (Var = mu + alpha mu^2); 0 for "poisson";
-        None for "gaussian".
+        None for "gaussian" and "binomial".
     df_resid
         n_obs - n_coef.
     n_iter, status
         (n_features,). See Status.
+    dispersion_status
+        (n_features,) when alpha was estimated, else None. See Status; ALPHA_ZERO means the
+        score at alpha = 1e-8 was negative, so alpha was set to 0.
     """
 
     family: str
@@ -54,6 +61,8 @@ class GLMResult:
     n_iter: np.ndarray
     status: np.ndarray
     _refit: Callable[[np.ndarray], GLMResult] = field(repr=False, compare=False)
+    dispersion_status: np.ndarray | None = None
+    link: str | None = None
 
     @property
     def n_coef(self) -> int:
@@ -105,7 +114,7 @@ class GLMResult:
         """Likelihood ratio test against a nested design, refitted with the same offsets and
         the same NB alpha.
 
-        Poisson and NB: stat = deviance(reduced) - deviance(full), chi-squared with
+        Poisson, NB and binomial: stat = deviance(reduced) - deviance(full), chi-squared with
         df = n_coef - n_coef(reduced). Gaussian: the F test of R's anova(test = "F").
         Nesting is not checked: X_reduced must span a subspace of the full design.
         """

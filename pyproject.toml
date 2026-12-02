@@ -29,6 +29,7 @@ optional-dependencies.rapids-cu12 = [
 [dependency-groups]
 dev = [ "ruff>=0.17" ]
 test = [
+  "mpmath>=1.4.1",
   "pytest>=9",
   "statsmodels>=0.14.4",
 ]

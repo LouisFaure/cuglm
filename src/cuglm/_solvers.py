@@ -11,21 +11,13 @@ import math
 
 import numpy as np
 
-from ._families import irls_weights, nb_deviance, nb_loglik
 from ._result import Status
 
 CONVERGED = Status.CONVERGED
 MAX_ITER = Status.MAX_ITER
 ALL_ZERO = Status.ALL_ZERO
 STALLED = Status.STALLED
-
-# exp() is evaluated on eta clipped to this range (mu from 1e-50 to 1e50, as in glmGamPoi).
-_ETA_MIN = math.log(1e-50)
-_ETA_MAX = math.log(1e50)
-
-
-def _mu(eta, xp):
-    return xp.exp(xp.clip(eta, _ETA_MIN, _ETA_MAX))
+ALL_ONE = Status.ALL_ONE
 
 
 def _batched_xtwx(X_outer, w, p):
@@ -60,37 +52,50 @@ def fit_gaussian_block(Y, X, offset, xp):
     }
 
 
-def fit_loglink_block(Y, X, X_outer, offset, alpha, *, tol, max_iter, max_halving, xp):
-    """Poisson (alpha = 0) or NB (alpha > 0) with a log link and fixed alpha per feature."""
+def fit_irls_block(Y, X, X_outer, offset, family, *, tol, max_iter, max_halving, xp, B_init=None):
+    """Fisher scoring for a non-Gaussian family (see _families) on one block of features.
+
+    Returns the per-feature results and, under "mu", the (n_obs, G) fitted means.
+    B_init warm-starts the coefficients (rows of all-zero features are ignored).
+    """
     n, p = X.shape
     G = Y.shape[1]
     all_zero = (Y > 0).sum(axis=0) == 0
+    # Binomial only: every y is 1, the mirror image of all-zero.
+    all_one = (Y == 1).all(axis=0) if family.bounded else xp.zeros(G, dtype=bool)
+    degenerate = all_zero | all_one
 
-    # Start from least squares on log(y + 0.5) - offset, one solve shared by all features.
+    # Start from least squares on the link of a smoothed response, one solve for all features.
     XtX = X.T @ X
-    B = xp.linalg.solve(XtX, X.T @ (xp.log(Y + 0.5) - offset)).T  # (G, p)
-    mu = _mu(X @ B.T + offset, xp)
-    dev = nb_deviance(Y, mu, alpha, xp)
+    B = xp.linalg.solve(XtX, X.T @ (family.init_eta(Y) - offset)).T  # (G, p)
+    if B_init is not None:
+        B = xp.where(xp.isfinite(B_init), B_init, B)
+    eta = X @ B.T + offset
+    mu = family.mean(eta)
+    dev = family.deviance(Y, eta, mu)
 
     n_iter = xp.zeros(G, dtype=xp.int32)
     status = xp.full(G, MAX_ITER, dtype=xp.int8)
-    done = all_zero.copy()
+    done = degenerate.copy()
 
     for _ in range(max_iter):
         idx = xp.flatnonzero(~done)
         if idx.size == 0:
             break
-        Ya, mua, aa, Ba, deva = Y[:, idx], mu[:, idx], alpha[idx], B[idx], dev[idx]
+        fam = family.take(idx)
+        Ya, mua, Ba, deva = Y[:, idx], mu[:, idx], B[idx], dev[idx]
         offa = _offset_cols(offset, idx)
 
-        H = _batched_xtwx(X_outer, irls_weights(mua, aa), p)
-        score = (X.T @ ((Ya - mua) / (1.0 + aa[None, :] * mua))).T
+        w, resid = fam.weights_and_resid(Ya, X @ Ba.T + offa, mua)
+        H = _batched_xtwx(X_outer, w, p)
+        score = (X.T @ resid).T
         step = xp.linalg.solve(H, score[:, :, None])[:, :, 0]
         step = xp.where(xp.isfinite(step).all(axis=1)[:, None], step, 0.0)
 
         B_new = Ba + step
-        mu_new = _mu(X @ B_new.T + offa, xp)
-        dev_new = nb_deviance(Ya, mu_new, aa, xp)
+        eta_new = X @ B_new.T + offa
+        mu_new = fam.mean(eta_new)
+        dev_new = fam.deviance(Ya, eta_new, mu_new)
 
         # Halve the step of each feature whose deviance went up (or is not finite).
         slack = 1e-12 * (xp.abs(deva) + 0.1)
@@ -102,10 +107,11 @@ def fit_loglink_block(Y, X, X_outer, offset, alpha, *, tol, max_iter, max_halvin
             j = xp.flatnonzero(worse)
             frac[j] *= 0.5
             B_j = Ba[j] + frac[j, None] * step[j]
-            mu_j = _mu(X @ B_j.T + _offset_cols(offa, j), xp)
+            eta_j = X @ B_j.T + _offset_cols(offa, j)
+            mu_j = family.take(idx[j]).mean(eta_j)
             B_new[j] = B_j
             mu_new[:, j] = mu_j
-            dev_new[j] = nb_deviance(Ya[:, j], mu_j, aa[j], xp)
+            dev_new[j] = family.take(idx[j]).deviance(Ya[:, j], eta_j, mu_j)
         stalled = ~(dev_new - deva <= slack)
 
         accept = ~stalled
@@ -119,18 +125,21 @@ def fit_loglink_block(Y, X, X_outer, offset, alpha, *, tol, max_iter, max_halvin
         status[idx[stalled]] = STALLED
         done[idx[converged | stalled]] = True
 
-    # Covariance at the final fit: the inverse Fisher information (dispersion fixed, scale 1).
-    H = _batched_xtwx(X_outer, irls_weights(mu, alpha), p)
-    H = xp.where(all_zero[:, None, None], xp.eye(p)[None], H)
+    # Covariance at the final fit: the inverse Fisher information (scale 1).
+    eta = X @ B.T + offset
+    w, _ = family.weights_and_resid(Y, eta, mu)
+    H = _batched_xtwx(X_outer, w, p)
+    H = xp.where(degenerate[:, None, None], xp.eye(p)[None], H)
     cov = xp.linalg.inv(H)
 
-    loglik = nb_loglik(Y, mu, alpha, xp)
-    # All-zero features: the likelihood's supremum is at mu -> 0, where P(y = 0) -> 1.
-    loglik[all_zero] = 0.0
-    B[all_zero] = np.nan
-    cov[all_zero] = np.nan
-    dev[all_zero] = 0.0
+    loglik = family.loglik(Y, eta, mu)
+    # All-zero (all-one) features: the likelihood's supremum is at mu -> 0 (p -> 1), where it is 1.
+    loglik[degenerate] = 0.0
+    B[degenerate] = np.nan
+    cov[degenerate] = np.nan
+    dev[degenerate] = 0.0
     status[all_zero] = ALL_ZERO
+    status[all_one] = ALL_ONE
     return {
         "coef": B,
         "cov": cov,
@@ -139,4 +148,5 @@ def fit_loglink_block(Y, X, X_outer, offset, alpha, *, tol, max_iter, max_halvin
         "scale": xp.ones(G),
         "n_iter": n_iter,
         "status": status,
+        "mu": mu,
     }

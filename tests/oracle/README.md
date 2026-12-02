@@ -21,10 +21,13 @@ pixi run fixtures
 | `nb_fixed_glmgampoi`     | `glm_gp(overdispersion = alpha)`       | `test_vs_r.py`               |
 | `nb_fixed_edger`         | `glmFit`, `glmLRT`                     | `test_vs_r.py`               |
 | `nb_fixed_deseq2`        | `nbinomWaldTest` with fixed dispersions | `test_vs_r.py`              |
-| `nb_mle_mass`            | `MASS::glm.nb`                         | dispersion estimation (next) |
-| `nb_mle_glmgampoi_cr`    | `glm_gp`, Cox-Reid adjusted            | dispersion estimation (next) |
-| `nb_mle_glmgampoi_nocr`  | `glm_gp`, no Cox-Reid adjustment       | dispersion estimation (next) |
+| `nb_mle_mass`            | `MASS::glm.nb`                         | `test_dispersion.py`         |
+| `nb_mle_glmgampoi_cr`    | `glm_gp`, Cox-Reid adjusted            | `test_dispersion.py`         |
+| `nb_mle_glmgampoi_nocr`  | `glm_gp`, no Cox-Reid adjustment       | `test_dispersion.py`         |
 | `nb_shrunk_glmgampoi`    | `glm_gp` with shrinkage, `test_de`     | later                        |
+| `binary`                 | simulated 0/1 peaks (cloglog model)    | `test_binomial.py`           |
+| `binomial_logit`         | `stats::glm(binomial)`                 | `test_binomial.py`           |
+| `binomial_cloglog`       | `stats::glm(binomial("cloglog"))`, offset log sf | `test_binomial.py` |
 
 Conventions:
 
@@ -34,3 +37,5 @@ Conventions:
 - R's glm uses `epsilon = 1e-12`, so the reference is converged well past cuglm's default.
 - Genes 0, 1 and 2 are edge cases: all zero, zero in the whole group-1 arm (the group coefficient
   diverges), and very low counts.
+- Binary peaks 0 to 3 are edge cases: all zero, all one, zero in the whole group-1 arm, a single 1.
+- New cases go at the end of `make_fixtures.R` so earlier cases keep their random draws.
