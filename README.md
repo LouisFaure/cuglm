@@ -59,11 +59,18 @@ out of the model.
 
 `res.status` is `SINGULAR` for a fit that converged where the Fisher information is singular to
 rounding. This happens when cells deep in a saturated tail leave a combination of coefficients
-unidentified, for example a patient covariate for a gene with no counts in that patient. The
+unidentified, for example a patient covariate for a gene with no counts in that patient, once
+an offset or the fit has pushed those cells to means below about 1e-13 of the others. The
 coefficients in that combination get NaN in `cov` and `se`, and so does any Wald test that uses
 them. The other coefficients keep their variances, so a test of the program or condition of
 interest stays valid. The deviance and `lrt()` stay valid as well, because the likelihood is
 still maximised.
+
+Without an offset, such a coefficient runs toward −∞ only until the deviance stops improving,
+typically around −20 to −30 relative to the other patients, where some information is left. The
+fit is then usually `CONVERGED`, not `SINGULAR`, and that coefficient has a huge `se` (10² to 10⁵)
+instead of NaN. Treat it as unidentified. The other coefficients, their variances and α are the
+same in both cases.
 
 ### Binarized peaks
 

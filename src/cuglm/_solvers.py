@@ -151,12 +151,15 @@ def newton_step(H, score, xp):
     still fail come back as zero with finite False.
     """
     eye = xp.eye(H.shape[-1])[None]
-    top = xp.maximum(xp.abs(xp.diagonal(H, axis1=1, axis2=2)).max(axis=1), 1e-300)[:, None, None]
-    newton = solve(H + _RIDGE[0] * top * eye, score[:, :, None], xp)[:, :, 0]
+    top = xp.abs(xp.diagonal(H, axis1=1, axis2=2)).max(axis=1)[:, None, None]
+    # Floored after scaling: a zero H (all weights underflowed) still gets a normal ridge, and a
+    # long but finite step that cap_step limits.
+    newton = solve(H + xp.maximum(_RIDGE[0] * top, 1e-300) * eye, score[:, :, None], xp)[:, :, 0]
     bad = ~valid_pred((score * newton).sum(axis=1), xp)
     if bool(bad.any()):
         j = xp.flatnonzero(bad)
-        newton[j] = solve(H[j] + _RIDGE[1] * top[j] * eye, score[j][:, :, None], xp)[:, :, 0]
+        ridge = xp.maximum(_RIDGE[1] * top[j], 1e-300)
+        newton[j] = solve(H[j] + ridge * eye, score[j][:, :, None], xp)[:, :, 0]
     finite = xp.isfinite(newton).all(axis=1)
     newton = xp.where(finite[:, None], newton, 0.0)
     return newton, finite, (score * newton).sum(axis=1)

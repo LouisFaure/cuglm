@@ -93,7 +93,9 @@ def test_score_precision(alpha):
 
 
 def test_cox_reid_derivatives_match_finite_differences():
-    """The Cox-Reid part of the score and Hessian, against the adjusted log-likelihood."""
+    """The Cox-Reid part of the score and Hessian, against the adjusted log-likelihood that
+    objective() returns, itself checked against log det(X^T W X) on a full-rank design."""
+    from cuglm._dispersion import objective
     from cuglm._families import nb_loglik
 
     Y = COUNTS["Y"][:, REGULAR]
@@ -101,14 +103,51 @@ def test_cox_reid_derivatives_match_finite_differences():
     X = COUNTS["X"]
     X_outer = (X[:, :, None] * X[:, None, :]).reshape(len(X), -1)
 
-    def objective(alpha):
-        w = mu / (1 + alpha * mu)
-        B = np.einsum("ip,ig,iq->gpq", X, w, X)
-        return nb_loglik(Y, mu, alpha, np) - 0.5 * np.linalg.slogdet(B)[1]
+    def obj(alpha):
+        return objective(Y, mu, alpha, X_outer, X.shape[1], 1.0, np)
 
     alpha = np.full(Y.shape[1], 0.4)
+    B = np.einsum("ip,ig,iq->gpq", X, mu / (1 + alpha * mu), X)
+    np.testing.assert_allclose(obj(alpha), nb_loglik(Y, mu, alpha, np) - 0.5 * np.linalg.slogdet(B)[1], rtol=1e-12)
     eps = 1e-4
-    up, mid, down = objective(alpha * np.exp(eps)), objective(alpha), objective(alpha * np.exp(-eps))
+    up, mid, down = obj(alpha * np.exp(eps)), obj(alpha), obj(alpha * np.exp(-eps))
     s, h = score_and_hessian(Y, mu, alpha, X, X_outer, 1.0, np)
     np.testing.assert_allclose(s, (up - down) / (2 * eps), rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(h, (up - 2 * mid + down) / eps**2, rtol=1e-3, atol=1e-3)
+
+
+def test_cox_reid_derivatives_with_a_silent_patient():
+    """X^T W X singular to rounding (a patient whose cells have mu ~1e-15): the score is the
+    derivative of objective() and the Hessian that of the score, and objective() differs from
+    the adjusted likelihood without those cells and that coefficient by a constant in alpha."""
+    from cuglm._dispersion import objective
+
+    rng = np.random.default_rng(3)
+    n, G = 400, 6
+    pat = rng.integers(0, 3, n)
+    X = np.column_stack([np.ones(n), rng.normal(size=n), pat == 1, pat == 2]).astype(float)
+    mu = np.exp(rng.normal(scale=0.5, size=(n, G)) + 0.5)
+    mu[pat == 2] *= np.exp(-35.0)
+    Y = rng.poisson(mu).astype(float)
+    keep = pat != 2
+
+    def outer(Z):
+        return (Z[:, :, None] * Z[:, None, :]).reshape(len(Z), -1)
+
+    def obj(alpha):
+        return objective(Y, mu, alpha, outer(X), 4, 1.0, np)
+
+    def lim(alpha):
+        return objective(Y[keep], mu[keep], alpha, outer(X[keep][:, :3]), 3, 1.0, np)
+
+    gaps = [obj(np.full(G, a)) - lim(np.full(G, a)) for a in (0.0, 0.05, 0.5, 5.0)]
+    np.testing.assert_allclose(gaps, np.broadcast_to(gaps[0], (4, G)), atol=1e-8)
+
+    alpha = np.full(G, 0.3)
+    eps = 1e-5
+    s, h = score_and_hessian(Y, mu, alpha, X, outer(X), 1.0, np)
+    fd = (obj(alpha * np.exp(eps)) - obj(alpha * np.exp(-eps))) / (2 * eps)
+    np.testing.assert_allclose(s, fd, rtol=1e-6, atol=1e-6)
+    s_up, _ = score_and_hessian(Y, mu, alpha * np.exp(eps), X, outer(X), 1.0, np)
+    s_down, _ = score_and_hessian(Y, mu, alpha * np.exp(-eps), X, outer(X), 1.0, np)
+    np.testing.assert_allclose(h, (s_up - s_down) / (2 * eps), rtol=1e-6, atol=1e-6)
