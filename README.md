@@ -1,107 +1,73 @@
 # cuglm
 
-Fit many generalized linear models on the GPU, one per feature, sharing one design matrix.
-The typical case is one model per gene across cells or samples.
+Fit many generalized linear models on the GPU, one per feature, sharing one design matrix
+(typically one model per gene or peak across cells or samples).
 
 Status: early development. Everything runs in float64 and is validated against statsmodels and R.
 
 ## Families
 
-| `family`     | Link     | Variance      | Dispersion                                      |
-| ------------ | -------- | ------------- | ----------------------------------------------- |
-| `"gaussian"` | identity | σ²            | estimated per feature from the residuals        |
-| `"poisson"`  | log      | μ             | 1                                               |
-| `"nb"`       | log      | μ + α μ²      | α per feature, fixed or estimated (`dispersion=`) |
-| `"binomial"` | logit or cloglog | μ (1 − μ) | 1; for a 0/1 response such as binarized peaks |
+| `family`     | Link             | Variance  | Dispersion                                        |
+| ------------ | ---------------- | --------- | ------------------------------------------------- |
+| `"gaussian"` | identity         | σ²        | estimated per feature from the residuals          |
+| `"poisson"`  | log              | μ         | 1                                                 |
+| `"nb"`       | log              | μ + α μ²  | α per feature, fixed or estimated (`dispersion=`) |
+| `"binomial"` | logit or cloglog | μ (1 − μ) | 1; for a 0/1 response such as binarized peaks     |
 
-α is the overdispersion, the same as glmGamPoi's `overdispersion`, statsmodels' `alpha`, edgeR's
-`dispersion` and DESeq2's dispersion. MASS's `theta` is 1/α.
+α is the overdispersion (glmGamPoi's `overdispersion`, statsmodels' `alpha`, edgeR/DESeq2's
+dispersion; MASS's `theta` is 1/α).
 
 ## Usage
 
 ```python
 import cuglm
 
-res = cuglm.fit(Y, X, family="nb", dispersion=alpha, size_factors=sf)
-res.coef        # (n_features, n_coef), natural log scale
-res.se          # standard errors
+res = cuglm.fit(Y, X, family="nb", dispersion="glmgampoi", size_factors=sf)
+res.coef                # (n_features, n_coef), natural log scale
+res.se                  # standard errors
 res.deviance
-res.wald(contrast)          # z, p-values
-res.lrt(X_reduced)          # likelihood ratio test against a nested design
+res.wald(contrast)      # stat, p-values
+res.lrt(X_reduced)      # likelihood ratio test against a nested design
 ```
 
-`Y` is observations × features (the AnnData orientation) and can be a NumPy, CuPy or SciPy/CuPy
-sparse matrix. `X` is observations × coefficients.
+`Y` is observations × features (AnnData orientation; NumPy, CuPy, or SciPy/CuPy sparse).
+`X` is observations × coefficients (include the intercept yourself). Pass `device="cpu"` to run
+the same algorithm in NumPy.
 
 ### NB dispersion
 
-`dispersion` is a fixed α (scalar or one per feature) or one of:
+`dispersion` is a fixed α (scalar or one per feature) or:
 
-- `"glmgampoi"`: glmGamPoi's per-gene estimate (`glm_gp(overdispersion_shrinkage = FALSE)`),
-  Cox-Reid adjusted by default.
-- `"mle"`: the joint maximum likelihood of α and the coefficients, as `MASS::glm.nb`. Where the
-  alternation between the two ends at a local maximum below the Poisson fit, cuglm returns the
-  Poisson fit (α = 0), which MASS does not. The estimate does not depend on the scale of the
-  size factors.
-
-On genes with only 1 to 5 nonzero cells, `"glmgampoi"` can differ from glmGamPoi by more than
-10×. The likelihood in α is nearly flat there, and glmGamPoi itself is erratic on such genes
-(for example α = 39501 with a coefficient of −393). On genes with more counts, the two agree
-to within 1%.
-
-`res.dispersion_status` says how each α was found (`cuglm.Status`): `CONVERGED`, `ALPHA_ZERO`
-(no overdispersion, α = 0), `NO_COX_REID` (the adjusted likelihood grows without bound, so α,
-possibly 0, is estimated without the adjustment, as glmGamPoi does), `ALPHA_MAX`, `STALLED` or
-`MAX_ITER`. When XᵀWX is singular, for example for a gene with no counts in one patient whose
-coefficient runs to −∞, the Cox-Reid term is taken on the directions the data identify. That
-is its limit as the coefficient diverges, the same as leaving those cells and that coefficient
-out of the model.
-
-`res.status` is `SINGULAR` for a fit that converged where the Fisher information is singular to
-rounding. This happens when cells deep in a saturated tail leave a combination of coefficients
-unidentified, for example a patient covariate for a gene with no counts in that patient, once
-an offset or the fit has pushed those cells to means below about 1e-13 of the others. The
-coefficients in that combination get NaN in `cov` and `se`, and so does any Wald test that uses
-them. The other coefficients keep their variances, so a test of the program or condition of
-interest stays valid. The deviance and `lrt()` stay valid as well, because the likelihood is
-still maximised.
-
-Without an offset, such a coefficient runs toward −∞ only until the deviance stops improving,
-typically around −20 to −30 relative to the other patients, where some information is left. The
-fit is then usually `CONVERGED`, not `SINGULAR`, and that coefficient has a huge `se` (10² to 10⁵)
-instead of NaN. Treat it as unidentified. The other coefficients, their variances and α are the
-same in both cases.
+- `"glmgampoi"`: glmGamPoi's per-gene estimate (`overdispersion_shrinkage = FALSE`), Cox-Reid
+  adjusted by default. Agrees with glmGamPoi within 1% except on very sparse genes (1–5 nonzero
+  cells), where α is poorly identified.
+- `"mle"`: joint MLE of α and the coefficients, as `MASS::glm.nb`, falling back to the Poisson
+  fit (α = 0) when it has higher likelihood.
 
 ### Binarized peaks
 
 ```python
-res = cuglm.fit(Y_binary, X, family="binomial")                                   # logit
-res = cuglm.fit(Y_binary, X, family="binomial", link="cloglog", size_factors=sf)  # see below
+res = cuglm.fit(Y_binary, X, family="binomial")                                  # logit
+res = cuglm.fit(Y_binary, X, family="binomial", link="cloglog", size_factors=sf)
 ```
 
-With `link="cloglog"`, P(y = 1) = 1 − exp(−exp(η)): the probability that a Poisson count with
-log-mean η is nonzero. If peaks are binarized counts, this is the exact model for them, and
-log(size factors) enters as an offset just as for counts. Logit is R's default binomial link.
+With `link="cloglog"`, P(y = 1) = 1 − exp(−exp(η)) is the exact probability that a Poisson count
+with log-mean η is nonzero, so `log(size_factors)` enters as an offset just as for counts.
+Unlike R's `glm`, cuglm uses the exact unclipped Bernoulli likelihood.
 
-cuglm uses the exact Bernoulli likelihood, where R's `glm` clips p into [ε, 1 − ε]. The two agree
-except for a cell deep in a saturated tail that the fit gets wrong, such as a 0 in a cell with a
-very large size factor under cloglog. There the clipped likelihood is flat while the score is
-not, and R can stop at a wrong fit; cuglm finds the MLE. The deviance of such a cell is its exact
-value, not R's −2 log ε = 72.1.
+A sparse 0/1 `Y` on the GPU uses a fused CUDA kernel that never densifies `Y` (requires a shared
+offset and at most 12 coefficients; otherwise cuglm warns and falls back to dense blocks).
 
-A sparse `Y` on the GPU (SciPy or CuPy, any 0/1 dtype) goes through a fused CUDA kernel that
-never densifies `Y`. For each peak, it marks the peak's nonzero cells in a bitmap in shared
-memory, then makes one pass over all cells. On an RTX PRO 6000 (Blackwell), 100,000 cells ×
-300,000 peaks at 3.6% density (1.1e9 nonzeros) fits in 12 s (logit) or 14 s (cloglog), and the
-likelihood ratio test for one coefficient takes another 10 to 12 s (`benchmarks/binary_peaks.py`).
-The kernel needs one offset shared by all peaks and at most 12 coefficients; otherwise cuglm
-warns and falls back to dense blocks.
+### Fit status and edge cases
 
-Peaks that are all 0 or all 1 get NaN coefficients (status `ALL_ZERO` / `ALL_ONE`), when the
-design can send every η to ±∞ (it can whenever it has an intercept). When a group has no 1s at
-all, or the 1s are separated along a covariate (both common in sparse data), a coefficient
-diverges, as in R. The deviance and the LRT stay usable; the Wald test does not. Under complete
-separation the fit may stop at `max_iter` (status `MAX_ITER`) as the deviance creeps toward 0.
+`res.status` and `res.dispersion_status` report per-feature outcomes (see `cuglm.Status`).
+
+- All-zero (or all-one, for binomial) features get NaN coefficients (`ALL_ZERO` / `ALL_ONE`) when
+  the design has no finite MLE (e.g., includes an intercept).
+- When a coefficient diverges (e.g., a group with no counts/1s, or separation), `deviance` and
+  `lrt()` remain valid while Wald tests on the diverging term do not: the fit is either `SINGULAR`
+  (NaN `cov`/`se` for unidentified terms only, keeping valid variances for the rest) or
+  `CONVERGED`/`MAX_ITER` with a very large `se`.
 
 ## Install
 
@@ -115,12 +81,14 @@ uv sync --extra rapids-cu12
 uv run pytest
 ```
 
-The reference values in `tests/data/r` come from R (glm, MASS, glmGamPoi, edgeR, DESeq2). R is
-not needed to run the tests. To rebuild them, see `tests/oracle/README.md`.
+Reference values in `tests/data/r` come from R (`glm`, `MASS`, `glmGamPoi`, `edgeR`, `DESeq2`);
+R is not needed to run the tests (see `tests/oracle/README.md` to rebuild them).
 
 ## Benchmark
 
-GPU only. It simulates an ATAC-like binary matrix on the GPU and fits it:
+GPU only. Simulates an ATAC-like sparse binary matrix on the GPU and fits it (on an RTX PRO 6000,
+100,000 cells × 300,000 peaks at 3.6% density fits in 12 s for logit or 14 s for cloglog, plus
+10–12 s for a single-coefficient LRT):
 
 ```bash
 python -u benchmarks/binary_peaks.py --cells 100000 --peaks 300000 --lrt
