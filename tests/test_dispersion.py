@@ -151,3 +151,153 @@ def test_cox_reid_derivatives_with_a_silent_patient():
     s_up, _ = score_and_hessian(Y, mu, alpha * np.exp(eps), X, outer(X), 1.0, np)
     s_down, _ = score_and_hessian(Y, mu, alpha * np.exp(-eps), X, outer(X), 1.0, np)
     np.testing.assert_allclose(h, (s_up - s_down) / (2 * eps), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("p", [1, 5, 16])
+def test_make_x_outer_batched_xtwx_matches_full(p, device):
+    """Upper-triangle make_x_outer + _batched_xtwx matches full (n, p*p) and explicit X^T W X."""
+    from cuglm._backend import asarray, get_xp, to_numpy
+    from cuglm._solvers import _batched_xtwx, make_x_outer
+
+    xp = get_xp(device)
+    rng = np.random.default_rng(10 + p)
+    n, G = 80, 9
+    X = rng.normal(size=(n, p))
+    w = rng.exponential(size=(n, G))
+
+    Xd = asarray(X, xp)
+    wd = asarray(w, xp)
+    H_triu = to_numpy(_batched_xtwx(make_x_outer(Xd, xp), wd, p))
+    X_full = asarray((X[:, :, None] * X[:, None, :]).reshape(n, p * p), xp)
+    H_full = to_numpy(_batched_xtwx(X_full, wd, p))
+    H_ref = np.einsum("ip,ig,iq->gpq", X, w, X)
+
+    np.testing.assert_array_equal(H_triu, H_triu.swapaxes(1, 2))
+    np.testing.assert_allclose(H_triu, H_full, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(H_triu, H_ref, rtol=1e-13, atol=1e-13)
+
+    H_empty = to_numpy(_batched_xtwx(make_x_outer(Xd, xp), asarray(w[:, :0], xp), p))
+    assert H_empty.shape == (0, p, p)
+    H_empty_full = to_numpy(_batched_xtwx(X_full, asarray(w[:, :0], xp), p))
+    assert H_empty_full.shape == (0, p, p)
+
+    with pytest.raises(ValueError, match="lookup"):
+        _batched_xtwx(make_x_outer(Xd, xp), wd, p + 1)
+
+
+def test_cr_fast_path_matches_restricted_path(device):
+    """Cox-Reid fast path (full.all()) matches the restricted V^T A V path, and mixed batches
+    with full-rank, silent-patient, zero-mu, and non-finite-mu features match independent
+    per-feature evaluation."""
+    from cuglm._backend import asarray, get_xp, to_numpy
+    from cuglm._dispersion import _cr_basis, _slice_basis, objective
+    from cuglm._solvers import make_x_outer
+
+    xp = get_xp(device)
+    rng = np.random.default_rng(42)
+    n, p = 300, 4
+    pat = rng.integers(0, 3, n)
+    X = np.column_stack([np.ones(n), rng.normal(size=n), pat == 1, pat == 2]).astype(float)
+    mu_full = np.exp(rng.normal(scale=0.5, size=(n, 5)) + 0.5)
+    Y_full = rng.poisson(mu_full).astype(float)
+    alpha_full = np.array([0.05, 0.2, 0.8, 3.0, 0.5])
+
+    Xd = asarray(X, xp)
+    X_outer = make_x_outer(Xd, xp)
+    Y_fd, mu_fd, a_fd = asarray(Y_full, xp), asarray(mu_full, xp), asarray(alpha_full, xp)
+
+    # Full-rank batch: p = 4 and p = 1.
+    for cols in (slice(None), slice(0, 1)):
+        Xc = Xd[:, cols]
+        pc = Xc.shape[1]
+        Xoc = make_x_outer(Xc, xp)
+        basis = _cr_basis(Xoc, mu_fd, pc, xp)
+        V, keep, ok, full = basis
+        assert bool(full.all())
+        forced_projected = (V, keep, ok, xp.zeros_like(full))
+
+        s_fast, h_fast = score_and_hessian(Y_fd, mu_fd, a_fd, Xc, Xoc, 1.0, xp, basis=basis)
+        s_proj, h_proj = score_and_hessian(Y_fd, mu_fd, a_fd, Xc, Xoc, 1.0, xp, basis=forced_projected)
+        o_fast = objective(Y_fd, mu_fd, a_fd, Xoc, pc, 1.0, xp, basis=basis)
+        o_proj = objective(Y_fd, mu_fd, a_fd, Xoc, pc, 1.0, xp, basis=forced_projected)
+
+        np.testing.assert_allclose(to_numpy(s_fast), to_numpy(s_proj), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(to_numpy(h_fast), to_numpy(h_proj), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(to_numpy(o_fast), to_numpy(o_proj), rtol=1e-12, atol=1e-12)
+
+    # Mixed batch: [full, silent patient, full, zero mu (finite B0), inf mu (non-finite B0)]
+    mu_mix = mu_full.copy()
+    mu_mix[pat == 2, 1] *= np.exp(-35.0)
+    mu_mix[:, 3] = 0.0
+    mu_mix[0, 4] = np.inf
+    Y_mix = Y_full.copy()
+    Y_mix[:, 3] = 0.0
+    Y_md, mu_md = asarray(Y_mix, xp), asarray(mu_mix, xp)
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        mix_basis = _cr_basis(X_outer, mu_md, p, xp)
+        assert to_numpy(mix_basis[3]).tolist() == [True, False, True, False, False]
+        assert to_numpy(mix_basis[2]).tolist() == [True, True, True, False, False]
+        assert not to_numpy(mix_basis[1])[4].any()
+
+        s_mix, h_mix = score_and_hessian(Y_md, mu_md, a_fd, Xd, X_outer, 1.0, xp, basis=mix_basis)
+        s_nob, h_nob = score_and_hessian(Y_md, mu_md, a_fd, Xd, X_outer, 1.0, xp)
+        o_mix = objective(Y_md, mu_md, a_fd, X_outer, p, 1.0, xp, basis=mix_basis)
+        o_nob = objective(Y_md, mu_md, a_fd, X_outer, p, 1.0, xp)
+
+    s_np, h_np, o_np = to_numpy(s_mix), to_numpy(h_mix), to_numpy(o_mix)
+    np.testing.assert_allclose(s_np, to_numpy(s_nob), rtol=1e-13, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(h_np, to_numpy(h_nob), rtol=1e-13, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(o_np, to_numpy(o_nob), rtol=1e-13, atol=1e-13, equal_nan=True)
+    for bad_col in (3, 4):
+        assert np.isnan(s_np[bad_col]) and np.isnan(h_np[bad_col]) and np.isneginf(o_np[bad_col])
+
+    # Independent per-feature evaluation (both basis=None and _slice_basis) matches the mixed batch.
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for g in range(5):
+            idx = xp.asarray([g])
+            for b in (None, _slice_basis(mix_basis, idx)):
+                sg, hg = score_and_hessian(Y_md[:, idx], mu_md[:, idx], a_fd[idx], Xd, X_outer, 1.0, xp, basis=b)
+                og = objective(Y_md[:, idx], mu_md[:, idx], a_fd[idx], X_outer, p, 1.0, xp, basis=b)
+                np.testing.assert_allclose(to_numpy(sg)[0], s_np[g], rtol=1e-12, atol=1e-12, equal_nan=True)
+                np.testing.assert_allclose(to_numpy(hg)[0], h_np[g], rtol=1e-12, atol=1e-12, equal_nan=True)
+                np.testing.assert_allclose(to_numpy(og)[0], o_np[g], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_to_x_basis_mixed_batch_matches_cpu(device):
+    """Device-side _to_x_basis blanks only unidentified rows/cols in a mixed batch."""
+    from cuglm._backend import asarray, get_xp, to_numpy
+    from cuglm._fit import _to_x_basis
+
+    xp = get_xp(device)
+    rng = np.random.default_rng(7)
+    p = 4
+    X = rng.normal(size=(50, p))
+    _, R = np.linalg.qr(X)
+    R_inv = np.linalg.inv(R)
+
+    coef = rng.normal(size=(3, p))
+    coef[2] = np.nan
+    A = rng.normal(size=(3, p, p))
+    cov = np.einsum("gik,gjk->gij", A, A)
+    cov[2] = np.nan
+
+    # Feature 0: regular (zero null). Feature 1: null direction aligned with X column 3.
+    # Feature 2: degenerate (all-NaN cov, zero null).
+    null = np.zeros((3, p, p))
+    e3_in_q = R @ np.array([0.0, 0.0, 0.0, 1.0])
+    null[1, :, 0] = e3_in_q / np.linalg.norm(e3_in_q)
+
+    res_cpu = _to_x_basis({"coef": coef.copy(), "cov": cov.copy(), "null": null.copy()}, R_inv, np)
+    res_dev = _to_x_basis(
+        {"coef": asarray(coef, xp), "cov": asarray(cov, xp), "null": asarray(null, xp)}, asarray(R_inv, xp), xp
+    )
+
+    assert "null" not in res_dev
+    cov_dev = to_numpy(res_dev["cov"])
+    np.testing.assert_allclose(to_numpy(res_dev["coef"]), res_cpu["coef"], rtol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(cov_dev, res_cpu["cov"], rtol=1e-13, equal_nan=True)
+    assert np.isfinite(cov_dev[0]).all()
+    assert np.isfinite(cov_dev[1, :3, :3]).all()
+    assert np.isnan(cov_dev[1, 3, :]).all() and np.isnan(cov_dev[1, :, 3]).all()
+    assert np.isnan(cov_dev[2]).all()
