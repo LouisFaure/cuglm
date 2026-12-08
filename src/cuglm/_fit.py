@@ -162,7 +162,8 @@ def fit(
                 indptr, indices, n_obs, Q_host, offset_host[:, 0], link,
                 tol=tol, max_iter=max_iter, max_halving=max_halving, coef_init=coef_init, diverge=diverge,
             )  # fmt: skip
-            out = _to_x_basis({key: to_numpy(value) for key, value in res.items()}, R_inv)
+            res = _to_x_basis(res, asarray(R_inv, xp), xp)
+            out = {key: to_numpy(value) for key, value in res.items()}
             return _result(Y, X_host, family, link, None, offset_host, out, None, opts)
         warnings.warn(
             f"the sparse binomial kernel needs one offset for all features and at most {MAX_COEF} coefficients; "
@@ -241,8 +242,9 @@ def _to_x_basis(out, R_inv, xp=np):
         share = N / xp.maximum(N.max(axis=1, keepdims=True), 1e-300)  # zero columns stay 0
         unidentified = (share > _NULL_SHARE).any(axis=2)
         if bool(unidentified.any()):
-            mask = unidentified[:, :, None] | unidentified[:, None, :]
-            out["cov"] = xp.where(mask, xp.nan, out["cov"])
+            g, j = xp.nonzero(unidentified)
+            out["cov"][g, j, :] = xp.nan
+            out["cov"][g, :, j] = xp.nan
     return out
 
 

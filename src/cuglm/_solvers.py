@@ -22,23 +22,36 @@ ALL_ONE = Status.ALL_ONE
 
 
 def make_x_outer(X, xp):
-    """Upper-triangular pairwise products ``(n, p*(p+1)//2)`` and their ``(i, j)`` indices."""
-    p = X.shape[1]
+    """Upper-triangular pairwise products ``(n, p*(p+1)//2)`` and a symmetric ``(p*p,)`` gather map."""
+    n, p = X.shape
     tri_i, tri_j = np.triu_indices(p)
-    i_d, j_d = xp.asarray(tri_i), xp.asarray(tri_j)
-    return X[:, i_d] * X[:, j_d], i_d, j_d
+    # Map every (i, j) entry of the symmetric p x p matrix to its upper-triangle column in X_triu.
+    lookup = np.empty((p, p), dtype=np.intp)
+    idx = np.arange(tri_i.size, dtype=np.intp)
+    lookup[tri_i, tri_j] = idx
+    lookup[tri_j, tri_i] = idx
+    # Fill row by row with broadcast views so peak memory stays at one (n, p*(p+1)//2) array.
+    X_triu = xp.empty((n, tri_i.size), dtype=X.dtype)
+    off = 0
+    for i in range(p):
+        m = p - i
+        X_triu[:, off : off + m] = X[:, i : i + 1] * X[:, i:]
+        off += m
+    return X_triu, xp.asarray(lookup.ravel())
 
 
-def _batched_xtwx(X_outer, w, p, xp):
-    """X^T diag(w_g) X for every column g of w via one symmetric upper-triangle GEMM."""
+def _batched_xtwx(X_outer, w, p):
+    """X^T diag(w_g) X for every column g of w via one symmetric upper-triangle GEMM.
+
+    Accepts either the tuple returned by ``make_x_outer`` or a raw ``(n, p*p)`` outer-product
+    array (kept for direct callers and unit tests).
+    """
     if not isinstance(X_outer, tuple):
         return (X_outer.T @ w).T.reshape(-1, p, p)
-    X_triu, i_d, j_d = X_outer
-    U = (X_triu.T @ w).T
-    H = xp.empty((U.shape[0], p, p), dtype=U.dtype)
-    H[:, i_d, j_d] = U
-    H[:, j_d, i_d] = U
-    return H
+    X_triu, lookup = X_outer
+    if lookup.size != p * p:
+        raise ValueError(f"X_outer lookup has {lookup.size} entries, expected {p * p} for p={p}")
+    return (X_triu.T @ w).T[:, lookup].reshape(-1, p, p)
 
 
 def _offset_cols(offset, idx):
@@ -284,7 +297,7 @@ def fit_irls_block(
         offa = _offset_cols(offset, idx)
 
         w, resid = fam.weights_and_resid(Ya, X @ Ba.T + offa, mua)
-        H = _batched_xtwx(X_outer, w, p, xp)
+        H = _batched_xtwx(X_outer, w, p)
         score = (X.T @ resid).T
         newton, finite, pred = newton_step(H, score, xp)
         step, capped = cap_step(newton, Ba, x_max, xp)
@@ -340,7 +353,7 @@ def fit_irls_block(
     # features (coefficients unused, possibly NaN) get eta = offset, so that nothing warns.
     eta = X @ xp.where(degenerate[:, None], 0.0, B).T + offset
     w, _ = family.weights_and_resid(Y, eta, mu)
-    H = _batched_xtwx(X_outer, w, p, xp)
+    H = _batched_xtwx(X_outer, w, p)
     H = xp.where(degenerate[:, None, None], xp.eye(p)[None], H)
     cov, null = covariance(H, status, xp)
 

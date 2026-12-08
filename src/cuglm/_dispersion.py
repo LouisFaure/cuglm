@@ -91,6 +91,7 @@ def _d_terms(y, alpha, xp):
 
 
 def _slice_basis(basis, idx):
+    """Subset a cached ``_cr_basis`` tuple along the feature axis (or return None)."""
     if basis is None:
         return None
     V, keep, ok, full = basis
@@ -98,7 +99,11 @@ def _slice_basis(basis, idx):
 
 
 def score_and_hessian(Y, mu, alpha, X, X_outer, cr_factor, xp, *, basis=None):
-    """d loglik / d log(alpha) and its derivative, per feature. alpha has shape (G,)."""
+    """d loglik / d log(alpha) and its derivative, per feature. alpha has shape (G,).
+
+    If ``basis`` is provided, it must be the ``_cr_basis(X_outer, mu, p, xp)`` tuple aligned
+    with the columns of ``mu``.
+    """
     p = X.shape[1]
     G = Y.shape[1]
     a = alpha[None, :]
@@ -109,17 +114,22 @@ def score_and_hessian(Y, mu, alpha, X, X_outer, cr_factor, xp, *, basis=None):
     hess = (mu * xg1 - Y * x / (1.0 + x) ** 2 + ad1).sum(axis=0)
     if cr_factor:
         w = mu / (1.0 + x)
-        w2 = w * w
-        BMN = _batched_xtwx(X_outer, xp.concatenate([w, w2, w2 * w], axis=1), p, xp)
+        # Fill [w, w^2, w^3] directly into one (n, 3G) buffer to avoid extra (n, G) temporaries.
+        W = xp.empty((Y.shape[0], 3 * G), dtype=w.dtype)
+        W[:, :G] = w
+        W[:, G : 2 * G] = w * w
+        W[:, 2 * G :] = W[:, G : 2 * G] * w
+        BMN = _batched_xtwx(X_outer, W, p)
         B, M, N = BMN[:G], BMN[G : 2 * G], BMN[2 * G :]
         V, keep, ok, full = _cr_basis(X_outer, mu, p, xp) if basis is None else basis
         # When all directions are kept (orthogonal V), trace invariants hold directly on B, M, N
         # without 6 batched (G, p, p) V^T A V multiplications.
         if not bool(full.all()):
             sub = xp.flatnonzero(~full)
-            B[sub] = _restrict(B[sub], V[sub], keep[sub], 1.0, xp)
-            M[sub] = _restrict(M[sub], V[sub], keep[sub], 0.0, xp)
-            N[sub] = _restrict(N[sub], V[sub], keep[sub], 0.0, xp)
+            V_sub, keep_sub, ok_sub = V[sub], keep[sub], ok[sub, None, None]
+            B[sub] = _restrict(xp.where(ok_sub, B[sub], 0.0), V_sub, keep_sub, 1.0, xp)
+            M[sub] = _restrict(xp.where(ok_sub, M[sub], 0.0), V_sub, keep_sub, 0.0, xp)
+            N[sub] = _restrict(xp.where(ok_sub, N[sub], 0.0), V_sub, keep_sub, 0.0, xp)
         BiM = solve(B, M, xp)
         BiN = solve(B, N, xp)
         T = xp.trace(BiM, axis1=1, axis2=2)
@@ -149,13 +159,14 @@ def _cr_basis(X_outer, mu, p, xp):
     with no direction switching in or out as alpha moves.
 
     ok is False where B0 is not finite or has no positive eigenvalue; the term is then NaN or
-    -inf, and the caller marks the feature STALLED.
+    -inf, and the caller marks the feature STALLED. full is True where ok holds and every
+    direction is kept, allowing callers to skip the orthogonal V^T A V similarity transforms.
     """
-    B0 = _batched_xtwx(X_outer, mu, p, xp)
+    B0 = _batched_xtwx(X_outer, mu, p)
     finite = xp.isfinite(B0).all(axis=(1, 2))
     lam, V = xp.linalg.eigh(xp.where(finite[:, None, None], B0, xp.eye(p)[None]))
     ok = finite & (lam[:, -1] > 0)
-    keep = (lam > _NULL_RCOND * lam[:, -1:]) & (lam > 0)
+    keep = ok[:, None] & (lam > _NULL_RCOND * lam[:, -1:]) & (lam > 0)
     full = ok & keep.all(axis=1)
     return V, keep, ok, full
 
@@ -171,13 +182,14 @@ def _restrict(A, V, keep, fill, xp):
 def objective(Y, mu, alpha, X_outer, p, cr_factor, xp, *, basis=None):
     """NB log-likelihood at fixed mu, minus cr_factor / 2 * log det(X^T W X); alpha may be 0.
 
-    log det is that of X^T W X on the directions of _cr_basis. A singular or non-finite
-    X^T W X there gives -inf, so that point never wins a comparison.
+    log det is that of X^T W X on the directions of _cr_basis (pass ``basis`` aligned with
+    the columns of ``mu`` to reuse a cached basis). A singular or non-finite X^T W X there
+    gives -inf, so that point never wins a comparison.
     """
     ll = nb_loglik(Y, mu, alpha, xp)
     if cr_factor:
         w = mu / (1.0 + alpha[None, :] * mu)
-        B = _batched_xtwx(X_outer, w, p, xp)
+        B = _batched_xtwx(X_outer, w, p)
         V, keep, ok, full = _cr_basis(X_outer, mu, p, xp) if basis is None else basis
         if not bool(full.all()):
             sub = xp.flatnonzero(~full)
