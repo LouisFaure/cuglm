@@ -20,7 +20,7 @@ from ._backend import (
 from ._dispersion import _TIE, estimate_dispersion_block, moment_dispersion, objective
 from ._families import FAMILIES, LINKS, Binomial, NegativeBinomial
 from ._result import GLMResult, Status
-from ._solvers import fit_gaussian_block, fit_irls_block
+from ._solvers import fit_gaussian_block, fit_irls_block, make_x_outer
 from ._sparse_binomial import MAX_COEF, as_binary_csc, fit_binomial_sparse
 
 
@@ -172,9 +172,9 @@ def fit(
 
     Ym = FeatureMatrix(Y, xp)
     Xd = asarray(Q_host, xp)
-    # X^T W X for every feature as one GEMM needs the (n_obs, p^2) outer products; the
-    # Gaussian fit does not.
-    X_outer = None if family == "gaussian" else (Xd[:, :, None] * Xd[:, None, :]).reshape(n_obs, n_coef * n_coef)
+    R_inv_d = asarray(R_inv, xp)
+    # Upper-triangle X^T W X outer products (n_obs, p*(p+1)//2); Gaussian does not need them.
+    X_outer = None if family == "gaussian" else make_x_outer(Xd, xp)
     if batch_size is None:
         batch_size = default_batch_size(n_obs, n_features, xp)
 
@@ -186,7 +186,6 @@ def fit(
         "scale": np.empty(n_features),
         "n_iter": np.empty(n_features, dtype=np.int32),
         "status": np.empty(n_features, dtype=np.int8),
-        "null": np.zeros((n_features, n_coef, n_coef)),  # see _solvers.covariance (Gaussian: none)
     }
     disp_status = np.empty(n_features, dtype=np.int8) if method is not None else None
     for start, stop in feature_blocks(n_features, batch_size):
@@ -215,10 +214,11 @@ def fit(
                 alpha_host[start:stop] = to_numpy(alpha_b)
                 disp_status[start:stop] = to_numpy(dstat)
             res.pop("mu")
+        res = _to_x_basis(res, R_inv_d, xp)
         for key, value in res.items():
             out[key][start:stop] = to_numpy(value)
 
-    return _result(Y, X_host, family, link, alpha_host, offset_host, _to_x_basis(out, R_inv), disp_status, opts)
+    return _result(Y, X_host, family, link, alpha_host, offset_host, out, disp_status, opts)
 
 
 # A coefficient whose share of a null direction (relative to the direction's largest) is
@@ -226,7 +226,7 @@ def fit(
 _NULL_SHARE = 1e-6
 
 
-def _to_x_basis(out, R_inv):
+def _to_x_basis(out, R_inv, xp=np):
     """Coefficients and covariances fitted on Q, mapped back to the columns of X.
 
     For a SINGULAR fit, the null directions of the information (out["null"], on Q) become
@@ -237,12 +237,12 @@ def _to_x_basis(out, R_inv):
     out["cov"] = R_inv @ out["cov"] @ R_inv.T
     null = out.pop("null", None)
     if null is not None:
-        N = np.abs(R_inv @ null)
-        share = N / np.maximum(N.max(axis=1, keepdims=True), 1e-300)  # zero columns stay 0
+        N = xp.abs(R_inv @ null)
+        share = N / xp.maximum(N.max(axis=1, keepdims=True), 1e-300)  # zero columns stay 0
         unidentified = (share > _NULL_SHARE).any(axis=2)
-        g, j = np.nonzero(unidentified)
-        out["cov"][g, j, :] = np.nan
-        out["cov"][g, :, j] = np.nan
+        if bool(unidentified.any()):
+            mask = unidentified[:, :, None] | unidentified[:, None, :]
+            out["cov"] = xp.where(mask, xp.nan, out["cov"])
     return out
 
 

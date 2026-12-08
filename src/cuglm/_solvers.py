@@ -21,9 +21,24 @@ STALLED = Status.STALLED
 ALL_ONE = Status.ALL_ONE
 
 
-def _batched_xtwx(X_outer, w, p):
-    """X^T diag(w_g) X for every column g of w, as one GEMM: (n, p*p)^T @ (n, G)."""
-    return (X_outer.T @ w).T.reshape(-1, p, p)
+def make_x_outer(X, xp):
+    """Upper-triangular pairwise products ``(n, p*(p+1)//2)`` and their ``(i, j)`` indices."""
+    p = X.shape[1]
+    tri_i, tri_j = np.triu_indices(p)
+    i_d, j_d = xp.asarray(tri_i), xp.asarray(tri_j)
+    return X[:, i_d] * X[:, j_d], i_d, j_d
+
+
+def _batched_xtwx(X_outer, w, p, xp):
+    """X^T diag(w_g) X for every column g of w via one symmetric upper-triangle GEMM."""
+    if not isinstance(X_outer, tuple):
+        return (X_outer.T @ w).T.reshape(-1, p, p)
+    X_triu, i_d, j_d = X_outer
+    U = (X_triu.T @ w).T
+    H = xp.empty((U.shape[0], p, p), dtype=U.dtype)
+    H[:, i_d, j_d] = U
+    H[:, j_d, i_d] = U
+    return H
 
 
 def _offset_cols(offset, idx):
@@ -269,7 +284,7 @@ def fit_irls_block(
         offa = _offset_cols(offset, idx)
 
         w, resid = fam.weights_and_resid(Ya, X @ Ba.T + offa, mua)
-        H = _batched_xtwx(X_outer, w, p)
+        H = _batched_xtwx(X_outer, w, p, xp)
         score = (X.T @ resid).T
         newton, finite, pred = newton_step(H, score, xp)
         step, capped = cap_step(newton, Ba, x_max, xp)
@@ -325,7 +340,7 @@ def fit_irls_block(
     # features (coefficients unused, possibly NaN) get eta = offset, so that nothing warns.
     eta = X @ xp.where(degenerate[:, None], 0.0, B).T + offset
     w, _ = family.weights_and_resid(Y, eta, mu)
-    H = _batched_xtwx(X_outer, w, p)
+    H = _batched_xtwx(X_outer, w, p, xp)
     H = xp.where(degenerate[:, None, None], xp.eye(p)[None], H)
     cov, null = covariance(H, status, xp)
 
